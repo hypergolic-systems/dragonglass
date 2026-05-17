@@ -542,20 +542,69 @@ namespace Dragonglass.Hud
             // always-on recipient" policy above. `_cefOwnsClick` is
             // gone — we no longer need to pair alpha-gated downs with
             // ups, since every down forwards.
+            //
+            // Click-count tracking lives here too. Chromium relies on
+            // the embedder to detect multi-click sequences and pass
+            // `click_count` on each press; without that, DOM `dblclick`
+            // never fires. `RecordClick` updates the running count on
+            // press, and the matching release re-uses it so CEF gets a
+            // matched down/up pair.
             for (int btn = 0; btn < 3; btn++)
             {
                 byte btnCode = UnityButtonToInputBtn(btn);
                 if (Input.GetMouseButtonDown(btn))
                 {
+                    int count = RecordClick(btn, mouse);
+                    int extra = held | (count << Layout.ClickCountShift);
                     _reader.WriteInputEvent(
-                        Layout.InputMouseDown, btnCode, cefX, cefY, held);
+                        Layout.InputMouseDown, btnCode, cefX, cefY, extra);
                 }
                 if (Input.GetMouseButtonUp(btn))
                 {
+                    int count = _click[btn].consecutiveCount;
+                    int extra = held | (count << Layout.ClickCountShift);
                     _reader.WriteInputEvent(
-                        Layout.InputMouseUp, btnCode, cefX, cefY, held);
+                        Layout.InputMouseUp, btnCode, cefX, cefY, extra);
                 }
             }
+        }
+
+        // --- Click-count tracking ---
+        // Matches macOS NSEvent.clickCount / Chromium's own
+        // event_pipeline rules: a press is the N+1th click if it
+        // arrives within `DoubleClickWindowSec` of the previous press
+        // *of the same button* and the cursor hasn't drifted more
+        // than `DoubleClickPixelTol` pixels since then. Otherwise the
+        // count resets to 1. Per-button state — clicking RIGHT after
+        // LEFT never extends the LEFT sequence.
+
+        private struct ClickTracker
+        {
+            public float lastDownTime;
+            public Vector3 lastDownPos;
+            public int consecutiveCount;
+        }
+        private readonly ClickTracker[] _click = new ClickTracker[3];
+
+        private const float DoubleClickWindowSec = 0.5f;
+        private const float DoubleClickPixelTol = 4f;
+
+        private int RecordClick(int btn, Vector3 pos)
+        {
+            ClickTracker t = _click[btn];
+            float now = Time.realtimeSinceStartup;
+            bool within = (now - t.lastDownTime) <= DoubleClickWindowSec
+                && Vector3.Distance(pos, t.lastDownPos) <= DoubleClickPixelTol
+                && t.consecutiveCount > 0;
+            t.consecutiveCount = within ? t.consecutiveCount + 1 : 1;
+            t.lastDownTime = now;
+            t.lastDownPos = pos;
+            // Cap at 255 — the wire packs `count` into a single byte
+            // of `extra` and the DOM only fires `dblclick` for count==2
+            // anyway, so deeper sequences are decorative at best.
+            if (t.consecutiveCount > 255) t.consecutiveCount = 255;
+            _click[btn] = t;
+            return t.consecutiveCount;
         }
 
         // Toggle a `ControlTypes.KEYBOARDINPUT` KSP input lock to match

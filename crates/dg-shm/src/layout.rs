@@ -153,6 +153,15 @@ pub const MOUSE_HELD_LEFT: i32 = 1 << 0;
 pub const MOUSE_HELD_RIGHT: i32 = 1 << 1;
 pub const MOUSE_HELD_MIDDLE: i32 = 1 << 2;
 
+// Per-event click count, packed into the high byte of `extra` on
+// INPUT_MOUSE_DOWN / INPUT_MOUSE_UP slots. The plugin tracks click
+// sequences per button and writes the running count here; the sidecar
+// passes it through to CEF as `click_count` on `send_mouse_click_event`
+// so Chromium can synthesize DOM `dblclick` (count == 2) and any
+// triple-click sequences. Middle bits (3-23) are reserved.
+pub const CLICK_COUNT_SHIFT: u32 = 24;
+pub const CLICK_COUNT_MASK: i32 = 0xFF << CLICK_COUNT_SHIFT;
+
 // Punch-through stream rects do NOT live in SHM. They ride directly
 // in the CEF render output (a hidden 1-px-tall encoding row at the
 // top of the page) and are decoded by the Unity-side plugin from the

@@ -258,10 +258,10 @@ fn mac_character_for(_windows_vk: i32) -> Option<u16> {
 /// and routes to an element off-screen (or nothing at all).
 fn inject_input_event(host: &cef::BrowserHost, evt: InputEvent, device_scale: f32) {
     use dg_shm::layout::{
-        INPUT_BTN_LEFT, INPUT_BTN_MIDDLE, INPUT_BTN_RIGHT, INPUT_KEY_CHAR, INPUT_KEY_DOWN,
-        INPUT_KEY_UP, INPUT_MOUSE_DOWN, INPUT_MOUSE_MOVE, INPUT_MOUSE_UP, INPUT_MOUSE_WHEEL,
-        KEY_MOD_ALT, KEY_MOD_CONTROL, KEY_MOD_META, KEY_MOD_SHIFT, MOUSE_HELD_LEFT,
-        MOUSE_HELD_MIDDLE, MOUSE_HELD_RIGHT,
+        CLICK_COUNT_SHIFT, INPUT_BTN_LEFT, INPUT_BTN_MIDDLE, INPUT_BTN_RIGHT, INPUT_KEY_CHAR,
+        INPUT_KEY_DOWN, INPUT_KEY_UP, INPUT_MOUSE_DOWN, INPUT_MOUSE_MOVE, INPUT_MOUSE_UP,
+        INPUT_MOUSE_WHEEL, KEY_MOD_ALT, KEY_MOD_CONTROL, KEY_MOD_META, KEY_MOD_SHIFT,
+        MOUSE_HELD_LEFT, MOUSE_HELD_MIDDLE, MOUSE_HELD_RIGHT,
     };
 
     // CEF's `cef_event_flags_t` bit values — the cef Rust crate doesn't
@@ -385,7 +385,13 @@ fn inject_input_event(host: &cef::BrowserHost, evt: InputEvent, device_scale: f3
                 _ => return,
             };
             let mouse_up = if evt.kind == INPUT_MOUSE_UP { 1 } else { 0 };
-            host.send_mouse_click_event(Some(&mouse_event), btn, mouse_up, 1);
+            // Click count rides in the high byte of `extra` (see
+            // `Layout.ClickCountShift` on the plugin side). Chromium
+            // uses this to synthesize DOM `dblclick` (count == 2) and
+            // triple-click sequences; without a non-1 count it only
+            // ever fires single-click events.
+            let click_count = (evt.extra >> CLICK_COUNT_SHIFT) & 0xFF;
+            host.send_mouse_click_event(Some(&mouse_event), btn, mouse_up, click_count);
         }
         INPUT_MOUSE_WHEEL => {
             host.send_mouse_wheel_event(Some(&mouse_event), 0, evt.extra);

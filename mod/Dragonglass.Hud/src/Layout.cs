@@ -163,6 +163,18 @@ namespace Dragonglass.Hud
         public const int MouseHeldRight = 1 << 1;
         public const int MouseHeldMiddle = 1 << 2;
 
+        // Per-event click count packed into the high byte of `extra`
+        // on InputMouseDown / InputMouseUp. Chromium relies on the
+        // embedder to drive multi-click sequences via the `click_count`
+        // field on CEF's mouse-click event — 1 for the first press,
+        // 2 for a quick second press at the same position, etc. — and
+        // it's the embedder's job to detect them. The plugin tracks
+        // them per button (see DragonglassHudAddon.RecordClick) and
+        // ORs the count in here. Middle bits (3-23) are reserved for
+        // future modifier packing.
+        public const int ClickCountShift = 24;
+        public const int ClickCountMask = 0xFF << 24;
+
         // Punch-through stream rects do NOT live in SHM. They ride
         // inside the CEF render output (a hidden 1-px-tall encoding row
         // at the top of the page) and are decoded by the Unity-side
