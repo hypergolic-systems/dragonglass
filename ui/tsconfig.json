@@ -1,7 +1,7 @@
 {
   "files": [],
   "references": [
-    { "path": "./apps/stock" },
+    { "path": "./apps/hud" },
     { "path": "./apps/workbench" }
   ]
 }

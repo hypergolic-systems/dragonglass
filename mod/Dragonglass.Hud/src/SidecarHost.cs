@@ -42,12 +42,15 @@ namespace Dragonglass.Hud
 
         // The bare specifier the synthesized shell HTML imports,
         // mapped via the sidecar's import map to a JS module under
-        // GameData/<Mod>/UI/. Defaults to stock; mods can replace it
-        // via OverrideEntry before the SidecarBootstrap coroutine
-        // fires EnsureRunning (i.e. during their own
-        // Startup.Instantly Awake — bootstrap yields one frame so
-        // overrides registered there land before spawn).
-        private static string _entrySpecifier = "@dragonglass/stock";
+        // GameData/<Mod>/UI/. Defaults to the DG hud shell — a
+        // pure-infrastructure router that mounts no UI of its own
+        // until a mod publishes views into SceneMapTopic. Mods that
+        // want to take over the entry entirely (instead of plugging
+        // into SceneMapTopic) call OverrideEntry before the
+        // SidecarBootstrap coroutine fires EnsureRunning (i.e. during
+        // their own Startup.Instantly Awake — bootstrap yields one
+        // frame so overrides registered there land before spawn).
+        private static string _entrySpecifier = "@dragonglass/hud";
 
         /// <summary>
         /// Override the import-map specifier the synthesized shell

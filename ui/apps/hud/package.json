@@ -1,5 +1,5 @@
 {
-  "name": "@dragonglass/stock",
+  "name": "@dragonglass/hud",
   "private": true,
   "version": "0.0.0",
   "type": "module",
@@ -14,14 +14,10 @@
   },
   "dependencies": {
     "@dragonglass/instruments": "*",
-    "@dragonglass/telemetry": "*",
-    "@dragonglass/windows": "*",
-    "@threlte/core": "^8.0.0",
-    "three": "^0.160.1"
+    "@dragonglass/telemetry": "*"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^5.0.0",
-    "@types/three": "^0.160.0",
     "svelte": "^5.0.0",
     "svelte-check": "^4.0.0",
     "typescript": "^5.6.3",

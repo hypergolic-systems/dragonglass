@@ -36,6 +36,18 @@ export type FlightWire = [
 // EditorState topic. Wire: [heldPartName | null].
 export type EditorStateWire = [string | null];
 
+// SceneMap topic. Mostly-static override map.
+// Wire is a plain JSON object: { [sceneId]: moduleSpecifier }.
+// Keys are KSP scene names ("FLIGHT", "EDITOR", ...) or arbitrary
+// virtual scene ids ("RND", ...). Specifiers must resolve via the
+// sidecar's import map (e.g. "@mymod/flight-hud").
+export type SceneMapWire = Record<string, string>;
+
+// VirtualScene topic. Active route override.
+// Wire: [virtualScene]. Non-empty string supersedes the KSP scene
+// in the DG Hud router; "" means "no override".
+export type VirtualSceneWire = [string];
+
 // Engine topic. Wire: [vesselId, [enginePoint, ...]].
 export type EnginePropellantWire = [
   string,  // resourceName

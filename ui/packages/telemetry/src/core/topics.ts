@@ -15,6 +15,7 @@ import type { AssemblyModel } from './assembly';
 import type { StageOps } from './stage-ops';
 import type { PartOps } from './part-data';
 import type { PartCatalogOps } from './part-catalog-data';
+import type { SceneMapOps, VirtualSceneOps } from './scene-map-ops';
 import type {
   ClockWire,
   GameWire,
@@ -26,6 +27,8 @@ import type {
   PartWire,
   PartCatalogWire,
   PortraitsWire,
+  SceneMapWire,
+  VirtualSceneWire,
 } from './wire';
 
 export const ClockTopic = topic<ClockWire>('clock');
@@ -59,6 +62,22 @@ export const PartCatalogTopic = topic<PartCatalogWire, PartCatalogOps>('partCata
  * compositor reveals the live IVA face beneath the placeholder.
  */
 export const PortraitsTopic = topic<PortraitsWire>('portraits');
+
+/**
+ * Scene → UI-module override map. Mostly static: mods publish their
+ * entries at startup and rarely mutate them. Hud.svelte reads this
+ * dict to look up which module to dynamic-import for the current
+ * effective scene.
+ */
+export const SceneMapTopic = topic<SceneMapWire, SceneMapOps>('sceneMap');
+
+/**
+ * Active virtual scene — a mod-defined route id that supersedes the
+ * KSP scene in DG's Hud router. Empty string means "no override".
+ * Split from SceneMapTopic so the frequently-changing route doesn't
+ * re-ship the override dict every transition.
+ */
+export const VirtualSceneTopic = topic<VirtualSceneWire, VirtualSceneOps>('virtualScene');
 
 /**
  * Per-part telemetry topic. The topic name embeds the part's KSP

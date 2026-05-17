@@ -8,8 +8,8 @@
     "typecheck": "tsc -b --noEmit"
   },
   "dependencies": {
+    "@dragonglass/hud": "*",
     "@dragonglass/instruments": "*",
-    "@dragonglass/stock": "*",
     "@dragonglass/telemetry": "*",
     "@dragonglass/windows": "*",
     "@threlte/core": "^8.0.0",

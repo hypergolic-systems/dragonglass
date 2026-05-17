@@ -4,6 +4,8 @@ export { type ConfigData } from './config-data';
 export { type EditorStateData } from './editor-state-data';
 export { type GameData } from './game-data';
 export { type GameOps } from './game-ops';
+export { type SceneMapData, type VirtualSceneData } from './scene-map-data';
+export { type SceneMapOps, type VirtualSceneOps } from './scene-map-ops';
 export {
   type Capability,
   CAP_FLIGHT_UI,
@@ -95,6 +97,8 @@ export {
   PartTopic,
   PartCatalogTopic,
   PortraitsTopic,
+  SceneMapTopic,
+  VirtualSceneTopic,
 } from './topics';
 export type { PortraitsWire, PortraitEntryWire } from './wire';
 export {

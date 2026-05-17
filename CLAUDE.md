@@ -1,6 +1,8 @@
 # Dragonglass
 
-A KSP mod that replaces the Flight UI with a web-based UI rendered in CEF (Chromium Embedded Framework). CEF runs in a sidecar process and shares a GPU texture with KSP — IOSurface on macOS, DXGI shared NT handle on Windows — for compositing.
+A KSP mod that hosts a web-based UI inside the game, rendered in CEF (Chromium Embedded Framework). CEF runs in a sidecar process and shares a GPU texture with KSP — IOSurface on macOS, DXGI shared NT handle on Windows — for compositing.
+
+Dragonglass is **pure infrastructure**: installing it alone produces no visible UI change. Other mods plug in views by publishing entries into `SceneMapTopic` (scene → module specifier) and navigating via `VirtualSceneTopic`; the DG hud shell dynamic-imports the module and mounts its default-exported Svelte component.
 
 ## Architecture
 
@@ -25,9 +27,9 @@ Three languages, three build systems, one monorepo:
 
 ### UI
 
-- `@dragonglass/instruments` — Reusable flight instrument components (Navball, tapes, readouts, clock).
+- `@dragonglass/instruments` — Reusable flight instrument components (Navball, tapes, readouts, clock, PunchThrough, DragonglassRoot). Library other mods consume.
 - `@dragonglass/telemetry` — Telemetry client: WebSocket transport, smoothing, simulated source for offline dev, Svelte stores.
-- `@dragonglass/stock` — The shipped flight UI app (deployed to `UI/Stock`).
+- `@dragonglass/hud` — Boot shell. Wraps `DragonglassRoot` (mounts the punch-through provider) and routes via `SceneMapTopic` + `VirtualSceneTopic`. Renders nothing on its own.
 - `@dragonglass/workbench` — Experimentation app (not shipped).
 
 ## Build
@@ -36,7 +38,7 @@ Requires: `just`, `cargo`, `dotnet`, `npm` (Xcode CLT on macOS).
 
 ```
 just build                  # everything (macOS-host targets)
-just ui-dev                 # stock app dev server
+just ui-dev                 # hud shell dev server
 just ui-build               # typecheck + production build
 just sidecar-bundle         # build + bundle macOS CEF sidecar .app
 just sidecar-bundle-windows # build + stage Windows CEF sidecar

@@ -7,14 +7,14 @@ import { resolve } from 'path';
 // Multi-entry library mode + Rollup's auto-chunking emits svelte's
 // client runtime, three.js, and other shared deps into one chunk
 // each, referenced by every entry that needs them. Result: every
-// runtime entry — including stock — shares a single Svelte runtime
-// instance. Third-party mods that import from these specifiers
-// share that runtime too; getKsp/setKsp contexts compose across the
-// whole tree.
+// runtime entry — including the hud shell — shares a single Svelte
+// runtime instance. Third-party mods that import from these
+// specifiers share that runtime too; getKsp/setKsp contexts compose
+// across the whole tree.
 //
 // The output drops into Dragonglass_Hud/UI/, where the static server
 // serves it like any other mod's UI directory. Specifiers like
-// `svelte` and `@dragonglass/stock` are mapped to URLs under
+// `svelte` and `@dragonglass/hud` are mapped to URLs under
 // /Dragonglass_Hud/UI/ via the import map.
 export default defineConfig({
   plugins: [svelte()],
@@ -41,7 +41,7 @@ export default defineConfig({
         'svelte/easing':                   resolve(__dirname, 'src/svelte-easing.ts'),
         three:                             resolve(__dirname, 'src/three.ts'),
         threlte:                           resolve(__dirname, 'src/threlte.ts'),
-        stock:                             resolve(__dirname, 'src/stock.ts'),
+        hud:                               resolve(__dirname, 'src/hud.ts'),
         'instruments/index':               resolve(__dirname, 'src/instruments.ts'),
         'windows/index':                   resolve(__dirname, 'src/windows.ts'),
         'telemetry/core':                  resolve(__dirname, 'src/telemetry-core.ts'),

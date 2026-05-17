@@ -17,7 +17,7 @@ ui-build: ui-typecheck
 
 # Build the Dragonglass runtime: ESM bundles published under known
 # import-map specifiers (svelte, three, threlte, instruments,
-# telemetry/*, stock). Emitted under ui/runtime/dist/. Consumed by
+# telemetry/*, hud). Emitted under ui/runtime/dist/. Consumed by
 # the sidecar's static server at /<mod>/UI/_runtime/.
 ui-runtime-build:
     cd ui && npm -w @dragonglass/runtime run build
@@ -241,10 +241,12 @@ dist-telemetry: (mod-build "Release")
     rm -rf "$stage"
     echo "Built → release/Dragonglass_Telemetry.zip"
 
-# Hud mod: Core plugin + Stock flight UI (platform-independent).
-# `ui-build` runs the full UI chain — instruments + runtime (which
-# includes stock as one of its entries) — so we don't list
-# ui-runtime-build separately here.
+# Hud mod: Core plugin + DG hud shell (platform-independent). DG is
+# pure infrastructure — the shell mounts no UI of its own; other mods
+# plug in views by publishing into SceneMapTopic. `ui-build` runs the
+# full UI chain — instruments + runtime (which includes the hud shell
+# as one of its entries) — so we don't list ui-runtime-build
+# separately here.
 dist-hud: ui-build (mod-build "Release") notices
     #!/usr/bin/env bash
     set -euo pipefail
@@ -252,15 +254,16 @@ dist-hud: ui-build (mod-build "Release") notices
     root="$stage/GameData/Dragonglass_Hud"
 
     # Core plugin + bundled Harmony. KSP doesn't provide Harmony
-    # itself; Dragonglass.Hud patches the stock stager/flight UI via
-    # Harmony so we ship 0Harmony.dll alongside. KSP's AssemblyLoader
-    # picks the highest-versioned copy if another mod also ships it.
+    # itself; Dragonglass.Hud uses Harmony for plugin-side patches
+    # (capability-gated stock UI hiders), so we ship 0Harmony.dll
+    # alongside. KSP's AssemblyLoader picks the highest-versioned
+    # copy if another mod also ships it.
     mkdir -p "$root/Plugins"
     cp mod/Dragonglass.Hud/build/Dragonglass.Hud.dll       "$root/Plugins/"
     cp mod/Dragonglass.Hud/build/0Harmony.dll              "$root/Plugins/"
 
     # Runtime ESM bundles: svelte, three, threlte, instruments,
-    # telemetry, stock — all built together so they share auto-chunked
+    # telemetry, hud — all built together so they share auto-chunked
     # internals (single Svelte runtime instance for the whole tree).
     # Land directly under UI/, where the sidecar serves them like any
     # other mod's UI directory (Dragonglass_Hud is just the mod whose

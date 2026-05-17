@@ -78,6 +78,7 @@ import type {
   PartCatalogData,
   PartCatalogEntry,
 } from '../core/part-catalog-data';
+import type { SceneMapData, VirtualSceneData } from '../core/scene-map-data';
 import { CATEGORY_BY_INDEX } from '../core/part-catalog-data';
 
 type ClockWire = [number, number | null];
@@ -184,6 +185,26 @@ export function decodeEditorState(raw: unknown): EditorStateData {
   const a = raw as EditorStateWire;
   editorStateScratch.heldPart = a[0] ?? null;
   return editorStateScratch as EditorStateData;
+}
+
+// SceneMap wire is a plain JSON object of scene → module-specifier.
+// Pass through after a shape guard; consumers treat the dict as
+// read-only.
+export function decodeSceneMap(raw: unknown): SceneMapData {
+  const overrides =
+    raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, string>)
+      : {};
+  return { overrides };
+}
+
+// VirtualScene wire is [virtualScene]. Scratch singleton.
+type VirtualSceneWire = [string];
+const virtualSceneScratch: { virtualScene: string } = { virtualScene: '' };
+export function decodeVirtualScene(raw: unknown): VirtualSceneData {
+  const a = raw as VirtualSceneWire;
+  virtualSceneScratch.virtualScene = a?.[0] ?? '';
+  return virtualSceneScratch as VirtualSceneData;
 }
 
 export function decodeGame(raw: unknown): GameData {

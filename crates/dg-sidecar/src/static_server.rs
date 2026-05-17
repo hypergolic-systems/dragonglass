@@ -10,7 +10,7 @@
 //!    under `GameData/` that has a `UI/` subdirectory is reachable
 //!    here. That includes `Dragonglass_Hud` itself (where the runtime
 //!    lives — svelte, instruments, telemetry, stock — addressable
-//!    via canonical specifiers like `svelte`/`@dragonglass/stock` in
+//!    via canonical specifiers like `svelte`/`@dragonglass/hud` in
 //!    the import map) and any third-party mod (`@<dir>` namespace).
 //!
 //! All file lookups go through `safe_join`, which lexically rejects
@@ -276,7 +276,7 @@ mod tests {
         let kerbalism_ui = gamedata.join("Kerbalism").join("UI");
         fs::create_dir_all(core_ui.join("chunks")).unwrap();
         fs::write(core_ui.join("svelte.js"), "// svelte").unwrap();
-        fs::write(core_ui.join("stock.js"), "// stock").unwrap();
+        fs::write(core_ui.join("hud.js"), "// hud").unwrap();
         fs::write(core_ui.join("runtime.css"), ":root { --x: 1; }").unwrap();
         fs::write(core_ui.join("chunks").join("deep-abc.js"), "// chunk").unwrap();
         fs::create_dir_all(&kerbalism_ui).unwrap();
@@ -284,14 +284,14 @@ mod tests {
 
         let base_url = start(StaticServerConfig {
             gamedata: gamedata.clone(),
-            entry: "@dragonglass/stock".into(),
+            entry: "@dragonglass/hud".into(),
         })
         .unwrap();
 
         // Synthesized shell.
         let shell = http_get(&format!("{base_url}/")).unwrap();
         assert!(shell.contains("<script type=\"importmap\">"));
-        assert!(shell.contains("@dragonglass/stock"));
+        assert!(shell.contains("@dragonglass/hud"));
         assert!(shell.contains("@kerbalism"));
         assert!(shell.contains("/Dragonglass_Hud/runtime.css"));
 
@@ -367,10 +367,10 @@ mod tests {
 
         let cfg = StaticServerConfig {
             gamedata,
-            entry: "@dragonglass/stock".into(),
+            entry: "@dragonglass/hud".into(),
         };
         let cached = CachedShell::new(&cfg);
-        assert!(cached.html.contains("@dragonglass/stock"));
+        assert!(cached.html.contains("@dragonglass/hud"));
         assert!(cached.html.contains(r#"href="/Dragonglass_Hud/runtime.css""#));
         assert!(cached.html.contains(r#""@kerbalism""#));
         // Kerbalism + Dragonglass_Hud both registered.

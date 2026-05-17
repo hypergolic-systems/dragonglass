@@ -97,7 +97,7 @@ dragonglass/
 │   │   ├── instruments/           @dragonglass/instruments — reusable flight instrument components
 │   │   └── telemetry/             @dragonglass/telemetry — WebSocket client + typed vessel state
 │   └── apps/
-│       ├── stock/                 @dragonglass/stock — the shipped flight UI (deployed to UI/Stock)
+│       ├── hud/                   @dragonglass/hud — boot shell (routes via SceneMapTopic; ships no UI of its own)
 │       └── workbench/             @dragonglass/workbench — experimentation (not shipped)
 │
 ├── docs/

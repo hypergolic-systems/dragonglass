@@ -5,10 +5,10 @@
 //! 1. The **runtime index** — a static list of (specifier, file
 //!    path) pairs that mirrors what the `ui/runtime/` build emits
 //!    into `Dragonglass_Hud/UI/`. These are bare specifiers like
-//!    `svelte`, `@dragonglass/instruments`, `@dragonglass/stock`,
+//!    `svelte`, `@dragonglass/instruments`, `@dragonglass/hud`,
 //!    that map to canonical npm-style names. They resolve to URLs
-//!    under `/Dragonglass_Hud/UI/` — the same place stock and the
-//!    other core packages live.
+//!    under `/Dragonglass_Hud/UI/` — the same place the hud shell
+//!    and the other core packages live.
 //!
 //! 2. The **mod scan** — every immediate child of `GameData/` that
 //!    has a `UI/` subdirectory becomes a Dragonglass UI mod with
@@ -47,7 +47,7 @@ pub const RUNTIME_INDEX: &[RuntimeEntry] = &[
     // Svelte 5 compiled-component output emits direct imports of
     // these internal sub-paths. Mapping them explicitly lets
     // externally-built UI mods (Nova et al.) share runtime chunks
-    // with stock instead of bundling their own Svelte instance.
+    // with the hud shell instead of bundling their own Svelte instance.
     RuntimeEntry { specifier: "svelte/internal/client",              path: "svelte/internal/client.js" },
     RuntimeEntry { specifier: "svelte/internal/disclose-version",    path: "svelte/internal/disclose-version.js" },
     RuntimeEntry { specifier: "svelte/internal/flags/legacy",        path: "svelte/internal/flags/legacy.js" },
@@ -70,7 +70,7 @@ pub const RUNTIME_INDEX: &[RuntimeEntry] = &[
     RuntimeEntry { specifier: "@dragonglass/telemetry/simulated",    path: "telemetry/simulated.js" },
     RuntimeEntry { specifier: "@dragonglass/telemetry/smoothing",    path: "telemetry/smoothing.js" },
     RuntimeEntry { specifier: "@dragonglass/telemetry/dragonglass",  path: "telemetry/dragonglass.js" },
-    RuntimeEntry { specifier: "@dragonglass/stock",                  path: "stock.js" },
+    RuntimeEntry { specifier: "@dragonglass/hud",                    path: "hud.js" },
 ];
 
 /// One discovered mod under `GameData/`. The directory is
@@ -86,7 +86,7 @@ pub struct ModDir {
 
 /// Walk the immediate children of `gamedata`, returning one `ModDir`
 /// per directory that has a `UI/` subdirectory. Includes
-/// `Dragonglass_Hud` — its UI files (svelte, stock, etc.) are
+/// `Dragonglass_Hud` — its UI files (svelte, hud, etc.) are
 /// addressable via `@dragonglass_hud/...` as a fallback to the
 /// canonical specifiers in `RUNTIME_INDEX`.
 /// Failures to read a child directory are skipped silently (logging
@@ -183,7 +183,7 @@ pub fn synthesize_shell(importmap_json: &str, entry: &str, runtime_css: &[String
 
 /// Enumerate top-level `*.css` files in `<gamedata>/Dragonglass_Hud/UI/`
 /// and return their URL paths. Used by `synthesize_shell` to auto-link
-/// Dragonglass's internal stylesheets (theme tokens, stock's compiled
+/// Dragonglass's internal stylesheets (theme tokens, hud's compiled
 /// CSS). Mod CSS is _not_ auto-linked — only files in the core
 /// directory. Missing/unreadable directory returns an empty vector.
 pub fn scan_runtime_css(gamedata: &Path) -> Vec<String> {
@@ -293,7 +293,7 @@ mod tests {
         let json = build_importmap(&mods);
         // Core runtime specifiers point under /Dragonglass_Hud/
         assert!(json.contains(r#""svelte": "/Dragonglass_Hud/svelte.js""#));
-        assert!(json.contains(r#""@dragonglass/stock": "/Dragonglass_Hud/stock.js""#));
+        assert!(json.contains(r#""@dragonglass/hud": "/Dragonglass_Hud/hud.js""#));
         assert!(
             json.contains(r#""@dragonglass/windows": "/Dragonglass_Hud/windows/index.js""#)
         );
@@ -310,10 +310,10 @@ mod tests {
     #[test]
     fn synthesize_shell_inlines_importmap_and_entry() {
         let map = "{\"imports\":{}}";
-        let html = synthesize_shell(map, "@dragonglass/stock", &[]);
+        let html = synthesize_shell(map, "@dragonglass/hud", &[]);
         assert!(html.contains("<script type=\"importmap\">"));
         assert!(html.contains("\"imports\""));
-        assert!(html.contains(r#"import "@dragonglass/stock";"#));
+        assert!(html.contains(r#"import "@dragonglass/hud";"#));
         assert!(html.contains(r#"<div id="app"></div>"#));
     }
 
@@ -321,14 +321,14 @@ mod tests {
     fn synthesize_shell_auto_links_runtime_css() {
         let html = synthesize_shell(
             "{}",
-            "@dragonglass/stock",
+            "@dragonglass/hud",
             &[
                 "/Dragonglass_Hud/runtime.css".into(),
-                "/Dragonglass_Hud/stock.css".into(),
+                "/Dragonglass_Hud/hud.css".into(),
             ],
         );
         assert!(html.contains(r#"<link rel="stylesheet" href="/Dragonglass_Hud/runtime.css">"#));
-        assert!(html.contains(r#"<link rel="stylesheet" href="/Dragonglass_Hud/stock.css">"#));
+        assert!(html.contains(r#"<link rel="stylesheet" href="/Dragonglass_Hud/hud.css">"#));
     }
 
     #[test]
@@ -344,7 +344,7 @@ mod tests {
         assert!(html.contains("<\\/script>"));
 
         let evil_map = r#"{"imports":{"x":"</script><img>"}}"#;
-        let html2 = synthesize_shell(evil_map, "@dragonglass/stock", &[]);
+        let html2 = synthesize_shell(evil_map, "@dragonglass/hud", &[]);
         assert!(!html2.contains("</script><img"));
         assert!(html2.contains("<\\/script>"));
     }

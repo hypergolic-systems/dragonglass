@@ -3,9 +3,9 @@
 Third-party KSP mods can publish browser UI packages alongside their KSP
 plugins. Dragonglass discovers them at startup and exposes each as a
 browser import-map specifier (`@<modname>`) that any other UI package —
-including the stock HUD — can import from. Stock and third-party UIs
-are symmetric: stock is just the mod whose `UI/` happens to ship the
-runtime.
+including the DG hud shell — can import from. The hud shell and
+third-party UIs are symmetric: the hud shell is just the mod whose
+`UI/` happens to ship the runtime.
 
 ## Discovery
 
@@ -16,8 +16,8 @@ startup. A directory is treated as a Dragonglass UI mod if it contains a
 ```
 GameData/
 ├── Dragonglass_Hud/
-│   └── UI/                 ← runtime: svelte.js, three.js, stock.js,
-│       ├── stock.js        │  instruments/, telemetry/, chunks/, …
+│   └── UI/                 ← runtime: svelte.js, three.js, hud.js,
+│       ├── hud.js          │  instruments/, telemetry/, chunks/, …
 │       ├── svelte.js
 │       └── …
 ├── Kerbalism/
@@ -37,8 +37,8 @@ The static server exposes one URL space:
 | `/<ModName>/<file>`      | `<gamedata>/<ModName>/UI/<file>`         |
 
 The on-disk `UI/` segment doesn't appear in URLs — it's implicit. So
-`@dragonglass/stock` resolves to `/Dragonglass_Hud/stock.js`, served
-from `<KSP>/GameData/Dragonglass_Hud/UI/stock.js`.
+`@dragonglass/hud` resolves to `/Dragonglass_Hud/hud.js`, served
+from `<KSP>/GameData/Dragonglass_Hud/UI/hud.js`.
 
 ## Import-map specifiers
 
@@ -74,7 +74,7 @@ specifiers:
 | `@dragonglass/telemetry/simulated`   | `/Dragonglass_Hud/telemetry/simulated.js`  |
 | `@dragonglass/telemetry/smoothing`   | `/Dragonglass_Hud/telemetry/smoothing.js`  |
 | `@dragonglass/telemetry/dragonglass` | `/Dragonglass_Hud/telemetry/dragonglass.js`|
-| `@dragonglass/stock`                 | `/Dragonglass_Hud/stock.js`                |
+| `@dragonglass/hud`                   | `/Dragonglass_Hud/hud.js`                  |
 
 These are also reachable as `@dragonglass_hud/<file>` via the standard
 mod-namespace mapping (`Dragonglass_Hud` is just another mod) — but the
@@ -82,18 +82,18 @@ canonical specifiers above are preferred.
 
 ## Shared runtime
 
-All core specifiers — including `@dragonglass/stock` — are built in a
+All core specifiers — including `@dragonglass/hud` — are built in a
 single Rollup pass. Shared deps (Svelte runtime, three.js, render
 helpers, snippet helpers) extract into `chunks/<name>-<hash>.js`.
 Every entry imports from the same chunk URLs, so the browser
 instantiates each shared module exactly once.
 
-That gives you **a single Svelte runtime instance** spanning stock,
-the runtime entries, and any third-party mod that imports from the
-runtime via the import map. `setContext` / `getContext` cross
+That gives you **a single Svelte runtime instance** spanning the hud
+shell, the runtime entries, and any third-party mod that imports from
+the runtime via the import map. `setContext` / `getContext` cross
 boundaries, stores subscribe across packages, effects propagate. Mods
 don't need to bundle their own copy of Svelte — and shouldn't, if they
-want to compose with stock's tree.
+want to compose with the hud shell's tree.
 
 ## CSS
 
@@ -114,8 +114,8 @@ stylesheet. No coordination at the call site.
 **Dragonglass-internal theme** — top-level `.css` files in
 `Dragonglass_Hud/UI/` are auto-`<link>`ed into the synthesized shell.
 The runtime build emits one consolidated `runtime.css` here covering
-theme tokens and stock's compiled component styles. **Mod CSS is not
-auto-linked**, by design — keeps mod stylesheets scoped via
+theme tokens and the hud shell's compiled component styles. **Mod CSS
+is not auto-linked**, by design — keeps mod stylesheets scoped via
 `adoptedStyleSheets`, avoids `:root`/`body` cascade collisions, gives
 mods deterministic ordering.
 
@@ -135,7 +135,7 @@ shell at request time:
 </head>
 <body>
   <div id="app"></div>
-  <script type="module">import "@dragonglass/stock";</script>
+  <script type="module">import "@dragonglass/hud";</script>
 </body>
 </html>
 ```
@@ -156,7 +156,7 @@ GameData/SampleMod/UI/
 
 ```js
 // index.js
-import { mount } from 'svelte';                                    // shared with stock
+import { mount } from 'svelte';                                    // shared runtime
 import { Navball } from '@dragonglass/instruments';                // shared component
 import { kspStore } from '@dragonglass/telemetry/svelte';          // shared store
 import sheet from './styles.css' with { type: 'css' };
@@ -164,8 +164,10 @@ import Widget from './components/widget.svelte';
 
 document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
 
-// Mount somewhere — in stock's tree (via setContext bridge), in your
-// own portal, or as a standalone page reachable via kspcli dg_open.
+// Mount somewhere — register a Svelte component as the default export
+// of a module URL, then publish it via SceneMapTopic from C# so DG's
+// hud shell dynamic-imports and mounts it for a given scene. Or take
+// over the boot entry entirely via SidecarHost.OverrideEntry.
 ```
 
 To exercise the mod once installed, attach the CEF devtools at
@@ -183,4 +185,4 @@ console.
 - **Mods that bundle their own Svelte run a separate runtime.** The
   shared runtime only covers code paths that import via the import
   map. Mods that pre-bundle Svelte get their own Svelte universe and
-  can't compose Svelte components with stock's tree.
+  can't compose Svelte components with the hud shell's tree.
