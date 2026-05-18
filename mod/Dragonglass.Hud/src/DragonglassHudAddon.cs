@@ -660,46 +660,60 @@ namespace Dragonglass.Hud
         /// OnGUI simply doesn't fire for key events, so we drop back
         /// to polling. Two passes:
         ///
-        ///   1. Walk a fixed list of non-character KeyCodes (arrows,
-        ///      Backspace, Delete, Escape, …) and emit KEY_DOWN /
-        ///      KEY_UP when `GetKeyDown` / `GetKeyUp` fires. These
-        ///      drive Chromium's DOM keydown / keyup and its editor
-        ///      commands (deleteContentBackward, MoveLeft, …).
+        ///   1. Walk every KeyCode that has a Windows VK mapping —
+        ///      navigation/editing keys (arrows, Backspace, …), the
+        ///      letter and digit rows, and the modifier pairs — and
+        ///      emit KEY_DOWN / KEY_UP when `GetKeyDown` / `GetKeyUp`
+        ///      fires. These drive Chromium's DOM keydown / keyup
+        ///      events for game-style hotkeys.
         ///   2. Iterate `Input.inputString`, emitting one KEY_CHAR per
         ///      UTF-16 code unit. Covers text-producing keys (letters,
         ///      digits, symbols, Backspace / Tab / Return — Unity
         ///      surfaces those as `\b` / `\t` / `\r` in inputString).
         ///
-        /// Scope note: we intentionally skip character-bearing
-        /// KeyCodes (A–Z, digits, punctuation, Shift/Ctrl/Alt/Cmd)
-        /// in pass 1 — pass 2 handles the character, and Chromium
-        /// doesn't need the RAWKEYDOWN for those to type into an
-        /// editable. The list below is limited to keys where the
-        /// CHAR path alone isn't enough: navigation, editing, and
-        /// shortcut triggers web UIs tend to wire keydown listeners
-        /// for.
+        /// Why pass 1 covers character-bearing keys too: Chromium's
+        /// standard DOM contract is `keydown` → `keypress` → `keyup`
+        /// per press. A web UI that uses `keydown`/`keyup` listeners
+        /// for hotkeys (e.g. tap-to-cycle vs hold-to-open) breaks if
+        /// only the CHAR-driven `keypress` fires. We forward both —
+        /// editables still type correctly because Chromium dispatches
+        /// keydown + the synthesised keypress from CHAR in their
+        /// normal order.
         /// </summary>
-        private static readonly KeyCode[] PolledKeyCodes = new[]
+        private static readonly KeyCode[] PolledKeyCodes = BuildPolledKeyCodes();
+
+        private static KeyCode[] BuildPolledKeyCodes()
         {
-            KeyCode.Backspace,
-            KeyCode.Tab,
-            KeyCode.Return,
-            KeyCode.KeypadEnter,
-            KeyCode.Escape,
-            KeyCode.PageUp,
-            KeyCode.PageDown,
-            KeyCode.End,
-            KeyCode.Home,
-            KeyCode.LeftArrow,
-            KeyCode.UpArrow,
-            KeyCode.RightArrow,
-            KeyCode.DownArrow,
-            KeyCode.Insert,
-            KeyCode.Delete,
-            KeyCode.F1, KeyCode.F2, KeyCode.F3, KeyCode.F4,
-            KeyCode.F5, KeyCode.F6, KeyCode.F7, KeyCode.F8,
-            KeyCode.F9, KeyCode.F10, KeyCode.F11, KeyCode.F12,
-        };
+            var list = new System.Collections.Generic.List<KeyCode>(96)
+            {
+                KeyCode.Backspace,
+                KeyCode.Tab,
+                KeyCode.Return,
+                KeyCode.KeypadEnter,
+                KeyCode.Escape,
+                KeyCode.Space,
+                KeyCode.PageUp,
+                KeyCode.PageDown,
+                KeyCode.End,
+                KeyCode.Home,
+                KeyCode.LeftArrow,
+                KeyCode.UpArrow,
+                KeyCode.RightArrow,
+                KeyCode.DownArrow,
+                KeyCode.Insert,
+                KeyCode.Delete,
+                KeyCode.F1, KeyCode.F2, KeyCode.F3, KeyCode.F4,
+                KeyCode.F5, KeyCode.F6, KeyCode.F7, KeyCode.F8,
+                KeyCode.F9, KeyCode.F10, KeyCode.F11, KeyCode.F12,
+                KeyCode.LeftShift,   KeyCode.RightShift,
+                KeyCode.LeftControl, KeyCode.RightControl,
+                KeyCode.LeftAlt,     KeyCode.RightAlt,
+                KeyCode.LeftCommand, KeyCode.RightCommand,
+            };
+            for (KeyCode k = KeyCode.A; k <= KeyCode.Z; k++) list.Add(k);
+            for (KeyCode k = KeyCode.Alpha0; k <= KeyCode.Alpha9; k++) list.Add(k);
+            return list.ToArray();
+        }
 
         private void SampleAndForwardKeyboard()
         {

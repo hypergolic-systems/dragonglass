@@ -213,11 +213,29 @@ fn mac_character_for(windows_vk: i32) -> Option<u16> {
     // values + legacy ASCII controls). Derived from
     // `<AppKit/NSEvent.h>` (NSDeleteCharacter, NS*ArrowFunctionKey,
     // NSPageUpFunctionKey, …).
+    //
+    // Letters and digits also live here. Plain ASCII for both: VK
+    // 0x41..=0x5A → lowercase 0x61..=0x7A; VK 0x30..=0x39 → digit
+    // 0x30..=0x39. Without these, `character` stays at 0 on
+    // RAWKEYDOWN for letter/digit keys — Chromium then treats each
+    // press as the documented "press with no character" sequence
+    // (two synthetic presses, no DOM keydown), so game-style hotkey
+    // listeners on `window.keydown` silently no-op. The CHAR pass
+    // still drives `keypress`/text input from the shifted character
+    // the plugin extracted from `Input.inputString`, so typing into
+    // editables is unaffected by this baseline.
+    if (0x41..=0x5A).contains(&windows_vk) {
+        return Some((windows_vk + 0x20) as u16); // 'A'..'Z' → 'a'..'z'
+    }
+    if (0x30..=0x39).contains(&windows_vk) {
+        return Some(windows_vk as u16);          // '0'..'9' identity
+    }
     let c: u16 = match windows_vk {
         0x08 => 0x7F,   // VK_BACK → NSDeleteCharacter
         0x09 => 0x09,   // VK_TAB
         0x0D => 0x0D,   // VK_RETURN
         0x1B => 0x1B,   // VK_ESCAPE
+        0x20 => 0x20,   // VK_SPACE
         0x21 => 0xF72C, // VK_PRIOR (PageUp)   → NSPageUpFunctionKey
         0x22 => 0xF72D, // VK_NEXT  (PageDown) → NSPageDownFunctionKey
         0x23 => 0xF72B, // VK_END              → NSEndFunctionKey
