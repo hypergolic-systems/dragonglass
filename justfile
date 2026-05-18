@@ -114,7 +114,13 @@ sidecar-bundle-windows:
 # --- C# (mod/) ---
 
 mod-build config="Release":
-    cd mod && dotnet build -c {{config}}
+    # `-t:Rebuild` instead of plain `build` to dodge .NET's incremental
+    # cache: with mono / dotnet, edits to source files occasionally
+    # don't invalidate the obj/ cache, so `dotnet build` reports
+    # "Build succeeded" while emitting yesterday's IL. Rebuild forces
+    # CoreCompile every time. The KSP DLLs are tiny (~100 KB); the
+    # extra two seconds is invisible next to UI build + sidecar bundle.
+    cd mod && dotnet build -c {{config}} -t:Rebuild
 
 # --- Native plugin (mod/native/) ---
 
