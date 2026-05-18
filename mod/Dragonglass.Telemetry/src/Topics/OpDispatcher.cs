@@ -33,6 +33,11 @@ namespace Dragonglass.Telemetry.Topics
             public string Topic;
             public string Op;
             public List<object> Args;
+            // Monotonically-increasing client-side sequence number on
+            // every frame. Used by the connection to drop any duplicate
+            // or out-of-order arrival before the op reaches a Topic —
+            // see `WebSocketConnection.TryAdvanceInboundSeq`.
+            public long Seq;
         }
 
         public OpDispatcher(TopicRegistry registry, WebSocketServer server)
@@ -48,6 +53,17 @@ namespace Dragonglass.Telemetry.Topics
             {
                 Debug.LogWarning(LogPrefix + "dropping malformed op frame from " +
                                  conn.Remote + ": " + Truncate(text, 120));
+                return;
+            }
+            // Protocol-level dedup. Every frame carries a monotonically
+            // increasing seq from the client; the connection rejects
+            // any non-monotonic arrival before the op reaches a Topic.
+            // Defence in depth — a misbehaving client (e.g. mounting
+            // a UI surface twice and attaching duplicate input
+            // listeners) won't silently double-fire side-effecting ops
+            // like pickPart / swapHeldPart from a single user action.
+            if (!conn.TryAdvanceInboundSeq(env.Seq))
+            {
                 return;
             }
             _queue.Enqueue(env);
@@ -119,9 +135,21 @@ namespace Dragonglass.Telemetry.Topics
                 args = a as List<object>;
                 if (args == null) return false;
             }
+            // `seq` is required for monotonic dedup; clients without it
+            // get a default 0 which fails after the first frame on a
+            // connection. The DG JS client always emits a positive,
+            // increasing seq — older clients should upgrade.
+            long seq = 0;
+            if (root.TryGetValue("seq", out object s))
+            {
+                if (s is double sd) seq = (long)sd;
+                else if (s is long sl) seq = sl;
+                else if (s is int si) seq = si;
+            }
             env.Topic = topic;
             env.Op = op;
             env.Args = args ?? new List<object>();
+            env.Seq = seq;
             return true;
         }
 

@@ -49,6 +49,19 @@ export class DragonglassTelemetry implements Ksp {
   private connectPromise: Promise<void> | null = null;
   private connectResolve: (() => void) | null = null;
 
+  // Monotonically-increasing sequence number stamped onto every
+  // outbound frame as `seq`. The server-side WebSocketConnection
+  // tracks the highest seq it has accepted and drops any non-monotonic
+  // arrival — defence in depth so a misbehaving client (e.g. a UI
+  // surface mounted twice and attaching duplicate input listeners)
+  // can't silently double-fire side-effecting ops from a single user
+  // action. Counter persists across reconnects; the server's per-
+  // connection state resets on fresh socket, so any bump stays
+  // monotonic over the new connection. Starts at 0 so the first `++`
+  // yields 1, and the server's `_lastInboundSeq` initialised to -1
+  // lets seq=1 through.
+  private outSeq = 0;
+
   constructor(url: string) {
     this.url = url;
   }
@@ -114,7 +127,7 @@ export class DragonglassTelemetry implements Ksp {
     // Fire-and-forget. No queueing across reconnects — the next user
     // action will send once the socket is back up.
     try {
-      ws.send(JSON.stringify({ topic: topic.name, op, args }));
+      ws.send(JSON.stringify({ topic: topic.name, op, args, seq: ++this.outSeq }));
     } catch (err) {
       console.warn('[dragonglass] send failed:', err);
     }
@@ -132,7 +145,7 @@ export class DragonglassTelemetry implements Ksp {
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     try {
-      ws.send(JSON.stringify({ op, topic: name }));
+      ws.send(JSON.stringify({ op, topic: name, seq: ++this.outSeq }));
     } catch (err) {
       console.warn('[dragonglass] ' + op + ' send failed:', err);
     }

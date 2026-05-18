@@ -36,6 +36,17 @@ namespace Dragonglass.Telemetry.WebSocket
         private Thread _readerThread;
         private volatile bool _disposed;
 
+        // Highest inbound `seq` we've accepted on this connection.
+        // Paired with the client-side counter on every outbound frame
+        // (see `dragonglass.ts:outSeq`) to filter duplicates and out-
+        // of-order arrivals at the transport boundary. Starts at -1
+        // so seq=0 — a fresh client whose counter hasn't bumped yet —
+        // passes through.
+        //
+        // Writes confined to the reader thread via
+        // `TryAdvanceInboundSeq`; no lock required.
+        private long _lastInboundSeq = -1;
+
         public string Remote { get { return _remote; } }
 
         public WebSocketConnection(
@@ -61,6 +72,21 @@ namespace Dragonglass.Telemetry.WebSocket
                 Name = "Dragonglass.Telemetry.Reader",
             };
             _readerThread.Start();
+        }
+
+        /// <summary>
+        /// Advance the inbound-sequence cursor if <paramref name="seq"/>
+        /// is greater than every seq previously seen on this connection.
+        /// Returns true on advance (caller should process the frame),
+        /// false on reject (duplicate / out-of-order — caller should
+        /// drop). Called from the reader thread by `OpDispatcher.OnText`
+        /// before enqueueing, so no synchronisation is needed.
+        /// </summary>
+        public bool TryAdvanceInboundSeq(long seq)
+        {
+            if (seq <= _lastInboundSeq) return false;
+            _lastInboundSeq = seq;
+            return true;
         }
 
         /// <summary>
