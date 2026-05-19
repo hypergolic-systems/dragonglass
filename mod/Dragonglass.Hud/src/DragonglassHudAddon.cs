@@ -709,15 +709,51 @@ namespace Dragonglass.Hud
                 KeyCode.LeftControl, KeyCode.RightControl,
                 KeyCode.LeftAlt,     KeyCode.RightAlt,
                 KeyCode.LeftCommand, KeyCode.RightCommand,
+                // Punctuation keys whose VK mappings exist below.
+                // Without these in the polled list the JS side sees
+                // only a CHAR event (no `keydown`), which breaks
+                // bindings like `/` for command-palette-style hotkeys.
+                KeyCode.Semicolon, KeyCode.Equals, KeyCode.Comma,
+                KeyCode.Minus, KeyCode.Period, KeyCode.Slash,
+                KeyCode.BackQuote, KeyCode.LeftBracket,
+                KeyCode.Backslash, KeyCode.RightBracket, KeyCode.Quote,
             };
             for (KeyCode k = KeyCode.A; k <= KeyCode.Z; k++) list.Add(k);
             for (KeyCode k = KeyCode.Alpha0; k <= KeyCode.Alpha9; k++) list.Add(k);
             return list.ToArray();
         }
 
+        // Auto-repeat state. The OS keyboard layer normally synthesises
+        // repeated KEY_DOWN events while a key is held — Unity's
+        // GetKeyDown/GetKeyUp expose only the edge transitions, so left
+        // alone the webview sees one keydown + one keyup no matter how
+        // long the user holds the key. That's wrong for Backspace
+        // (deletes only one char), arrow keys, repeated letter input,
+        // etc. We synthesise the repeat ourselves: first repeat after a
+        // 500ms initial delay, then a ~30Hz steady cadence. Matches
+        // typical OS defaults closely enough for "feels right".
+        private const float KeyRepeatInitialDelaySec = 0.5f;
+        private const float KeyRepeatIntervalSec = 0.033f;
+        private struct HeldKey { public float PressTime; public float LastRepeatTime; }
+        private readonly System.Collections.Generic.Dictionary<KeyCode, HeldKey> _heldKeys =
+            new System.Collections.Generic.Dictionary<KeyCode, HeldKey>();
+        // Keys that should NEVER auto-repeat — modifiers (they don't
+        // produce a stream of events at the OS level either) and
+        // toggles like CapsLock (one transition per press).
+        private static readonly System.Collections.Generic.HashSet<KeyCode> NoRepeatKeys =
+            new System.Collections.Generic.HashSet<KeyCode>
+            {
+                KeyCode.LeftShift, KeyCode.RightShift,
+                KeyCode.LeftControl, KeyCode.RightControl,
+                KeyCode.LeftAlt, KeyCode.RightAlt,
+                KeyCode.LeftCommand, KeyCode.RightCommand,
+                KeyCode.CapsLock,
+            };
+
         private void SampleAndForwardKeyboard()
         {
             int mods = CurrentModifierMask();
+            float now = Time.unscaledTime;
 
             for (int i = 0; i < PolledKeyCodes.Length; i++)
             {
@@ -730,6 +766,25 @@ namespace Dragonglass.Hud
                         _reader.WriteInputEvent(
                             Layout.InputKeyDown, Layout.InputBtnNone, vk, mods);
                     }
+                    if (!NoRepeatKeys.Contains(k))
+                    {
+                        _heldKeys[k] = new HeldKey { PressTime = now, LastRepeatTime = now };
+                    }
+                }
+                else if (_heldKeys.TryGetValue(k, out HeldKey state) && Input.GetKey(k))
+                {
+                    if (now - state.PressTime >= KeyRepeatInitialDelaySec &&
+                        now - state.LastRepeatTime >= KeyRepeatIntervalSec)
+                    {
+                        int vk = UnityKeyCodeToWindowsVk(k);
+                        if (vk != 0)
+                        {
+                            _reader.WriteInputEvent(
+                                Layout.InputKeyDown, Layout.InputBtnNone, vk, mods);
+                        }
+                        state.LastRepeatTime = now;
+                        _heldKeys[k] = state;
+                    }
                 }
                 if (Input.GetKeyUp(k))
                 {
@@ -739,6 +794,7 @@ namespace Dragonglass.Hud
                         _reader.WriteInputEvent(
                             Layout.InputKeyUp, Layout.InputBtnNone, vk, mods);
                     }
+                    _heldKeys.Remove(k);
                 }
             }
 

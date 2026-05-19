@@ -247,6 +247,25 @@ fn mac_character_for(windows_vk: i32) -> Option<u16> {
         0x2D => 0xF746, // VK_INSERT           → NSHelpFunctionKey
         0x2E => 0xF728, // VK_DELETE (forward) → NSDeleteFunctionKey
         0x70..=0x7B => 0xF704 + (windows_vk - 0x70) as u16, // F1..F12
+        // Punctuation — unshifted ASCII char. Without these, RAWKEYDOWN
+        // for `;`, `/`, `[`, `'` etc. lands with `character = 0` on
+        // macOS, which Chromium treats as "press with no character" and
+        // suppresses the DOM `keydown` (same failure mode the comment
+        // above documents for letters/digits). Shift-modified variants
+        // (`?` for slash, `:` for semicolon, …) still flow through the
+        // CHAR pass for text input — these baseline chars are just to
+        // unblock the keydown for hotkey listeners on `window`.
+        0xBA => b';'  as u16, // VK_OEM_1      ;:
+        0xBB => b'='  as u16, // VK_OEM_PLUS   =+
+        0xBC => b','  as u16, // VK_OEM_COMMA  ,<
+        0xBD => b'-'  as u16, // VK_OEM_MINUS  -_
+        0xBE => b'.'  as u16, // VK_OEM_PERIOD .>
+        0xBF => b'/'  as u16, // VK_OEM_2      /?
+        0xC0 => b'`'  as u16, // VK_OEM_3      `~
+        0xDB => b'['  as u16, // VK_OEM_4      [{
+        0xDC => b'\\' as u16, // VK_OEM_5      \|
+        0xDD => b']'  as u16, // VK_OEM_6      ]}
+        0xDE => b'\'' as u16, // VK_OEM_7      '"
         _ => return None,
     };
     Some(c)
