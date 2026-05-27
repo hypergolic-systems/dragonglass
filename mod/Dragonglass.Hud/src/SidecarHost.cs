@@ -52,15 +52,16 @@ namespace Dragonglass.Hud
         // frame so overrides registered there land before spawn).
         private static string _entrySpecifier = "@dragonglass/hud";
 
-        // Integer supersampling multiplier passed to the sidecar as
-        // `--render-scale=<n>`. Default 1 = off. Mods opt in via
-        // SetRenderScale(2) (or higher) during Startup.Instantly Awake
-        // to make CEF raster at N× the window resolution; the Unity
-        // blit downsamples bilinearly when stretching the SS texture
-        // into the screen-sized RawImage. The cost is real (4× CEF
-        // GPU work + 4× HUD texture memory at SS=2), so this is opt-in
-        // per mod rather than a default.
-        private static int _renderScale = 1;
+        // Fractional supersampling multiplier passed to the sidecar
+        // as `--render-scale=<f>`. Default 1.0 = off. Mods opt in via
+        // SetRenderScale(2.0) (clean integer, ~4× cost) or
+        // SetRenderScale(1.5f) (sweet-spot middle ground, ~2.25× cost
+        // for roughly 75% of the glyph-crispness win) during
+        // Startup.Instantly Awake. The Unity blit downsamples
+        // bilinearly when stretching the SS texture into the
+        // screen-sized RawImage. Opt-in per mod since the GPU /
+        // memory cost is non-trivial.
+        private static float _renderScale = 1.0f;
 
         /// <summary>
         /// Override the import-map specifier the synthesized shell
@@ -81,25 +82,29 @@ namespace Dragonglass.Hud
 
         /// <summary>
         /// Set the CEF render-scale multiplier on top of the native
-        /// device scale. <paramref name="scale"/> = 2 makes CEF raster
-        /// at 2× the window resolution (4× pixels), recovering glyph
-        /// crispness lost to CEF's grayscale anti-aliasing — subpixel
-        /// AA is unreachable through Unity's offscreen-then-composite
-        /// pipeline regardless of OS. Clamped to [1, 4]. Must be
-        /// called during Awake of a Startup.Instantly KSPAddon, same
-        /// timing constraint as OverrideEntry: sidecar spawn is
-        /// deferred one frame past Instantly. Last-writer-wins.
+        /// device scale. <paramref name="scale"/> = 2.0 makes CEF
+        /// raster at 2× the window resolution (4× pixels), recovering
+        /// glyph crispness lost to CEF's grayscale anti-aliasing —
+        /// subpixel AA is unreachable through Unity's offscreen-then-
+        /// composite pipeline regardless of OS. 1.5 is a useful
+        /// middle ground (~2.25× cost for ~75% of the win, with
+        /// minor bilinear-phase artifacts on hairline geometry).
+        /// Clamped to [1.0, 4.0]. Must be called during Awake of a
+        /// Startup.Instantly KSPAddon, same timing constraint as
+        /// OverrideEntry: sidecar spawn is deferred one frame past
+        /// Instantly. Last-writer-wins.
         ///
         /// Cost scales quadratically with the multiplier: at 2×,
         /// expect 4× the CEF GPU rasterisation cost and 4× the HUD
         /// texture memory (an extra ~100 MB at 1920×1080, ~400 MB at
-        /// 4K). The win is text and SVG that survive grayscale AA
-        /// without thickening or font swaps.
+        /// 4K). At 1.5× it's roughly 2.25× both. The win is text and
+        /// SVG that survive grayscale AA without thickening or font
+        /// swaps.
         /// </summary>
-        public static void SetRenderScale(int scale)
+        public static void SetRenderScale(float scale)
         {
-            if (scale < 1) scale = 1;
-            if (scale > 4) scale = 4;
+            if (!(scale >= 1.0f)) scale = 1.0f; // also rejects NaN
+            if (scale > 4.0f) scale = 4.0f;
             _renderScale = scale;
         }
 
@@ -194,7 +199,8 @@ namespace Dragonglass.Hud
                             deviceScale.ToString("0.###",
                                 System.Globalization.CultureInfo.InvariantCulture)
                             + " --render-scale=" +
-                            _renderScale.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                            _renderScale.ToString("0.###",
+                                System.Globalization.CultureInfo.InvariantCulture),
                         UseShellExecute = false,
                         RedirectStandardOutput = true,
                         RedirectStandardError = true,

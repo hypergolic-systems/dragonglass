@@ -69,17 +69,19 @@ pub struct KspRenderHandlerInner {
     /// page: 1.0 → 1x, 2.0 → Retina/hi-DPI Windows. Set once at
     /// sidecar launch from the `--device-scale` CLI flag.
     device_scale_bits: Arc<AtomicU32>,
-    /// Integer supersampling multiplier on top of `device_scale`. CEF
-    /// is told the effective `device_scale_factor` is
+    /// Fractional supersampling multiplier on top of `device_scale`.
+    /// CEF is told the effective `device_scale_factor` is
     /// `device_scale * render_scale`, so it paints at that resolution
-    /// — `render_scale=2` produces a 4× pixel paint that the Unity
+    /// — `render_scale=2.0` produces a 4× pixel paint that the Unity
     /// blit downsamples bilinearly when stretching the SS texture into
-    /// the screen-sized RawImage. Used to recover the lost-subpixel-AA
-    /// glyph crispness in CEF's grayscale-AA pipeline on macOS.
+    /// the screen-sized RawImage. `1.5` is a useful middle ground:
+    /// ~2.25× cost for roughly 75% of the glyph-crispness win, at the
+    /// price of minor phase artifacts on hairline geometry (bilinear
+    /// from a non-integer source has uneven sample weighting).
     /// `view_rect` is NOT affected — the page lays out at the same
     /// DIP size; it just sees a denser-than-physical DPR. Set once at
-    /// sidecar launch from the `--render-scale` CLI flag; 1 = off.
-    render_scale: u32,
+    /// sidecar launch from the `--render-scale` CLI flag; 1.0 = off.
+    render_scale: f32,
     writer: Arc<Mutex<ShmWriter>>,
     frame_counter: Arc<AtomicU64>,
     /// Most recently observed IOSurfaceID from `on_accelerated_paint`.
@@ -105,14 +107,14 @@ pub struct KspRenderHandlerInner {
 }
 
 impl KspRenderHandlerInner {
-    pub fn new(writer: ShmWriter, device_scale: f32, render_scale: u32) -> Self {
+    pub fn new(writer: ShmWriter, device_scale: f32, render_scale: f32) -> Self {
         let width = writer.width();
         let height = writer.height();
         Self {
             width: Arc::new(AtomicU32::new(width)),
             height: Arc::new(AtomicU32::new(height)),
             device_scale_bits: Arc::new(AtomicU32::new(device_scale.to_bits())),
-            render_scale: render_scale.max(1),
+            render_scale: render_scale.max(1.0),
             writer: Arc::new(Mutex::new(writer)),
             frame_counter: Arc::new(AtomicU64::new(0)),
             last_io_surface_id: Arc::new(AtomicU32::new(0)),
@@ -132,12 +134,12 @@ impl KspRenderHandlerInner {
         f32::from_bits(self.device_scale_bits.load(Ordering::Acquire))
     }
 
-    /// Integer supersampling multiplier (≥ 1). Used by the main loop's
-    /// resize handler to scale the IOSurface / D3D11 canvas bridge
-    /// dimensions up, and by `screen_info` to inflate the
-    /// `device_scale_factor` reported to CEF so it rasters at the
-    /// higher density.
-    pub fn render_scale(&self) -> u32 {
+    /// Fractional supersampling multiplier (≥ 1.0). Used by the main
+    /// loop's resize handler to scale the IOSurface / D3D11 canvas
+    /// bridge dimensions up (with rounding to nearest integer pixel),
+    /// and by `screen_info` to inflate the `device_scale_factor`
+    /// reported to CEF so it rasters at the higher density.
+    pub fn render_scale(&self) -> f32 {
         self.render_scale
     }
 
@@ -251,8 +253,7 @@ wrap_render_handler! {
             // CEF supersamples, while keeping the rect itself in the
             // same DIP space the page has always seen.
             let native_scale = self.handler.device_scale().max(0.1);
-            info.device_scale_factor = native_scale
-                * self.handler.render_scale() as f32;
+            info.device_scale_factor = native_scale * self.handler.render_scale();
             // The DIP rect reported to the page MUST use only the
             // native scale — using the inflated scale here would
             // shrink window.screen.{width,height} by render_scale and

@@ -458,6 +458,16 @@ fn push_nav_chunk(buf: &mut Vec<u8>, evt: &InputEvent, expected: usize) {
     buf.extend_from_slice(&tmp[..take]);
 }
 
+/// Multiply a pixel dimension by the render-scale factor, rounding
+/// to the nearest whole pixel and clamping to ≥ 1 (an IOSurface
+/// can't be zero-sized). The non-integer-ratio downsample has minor
+/// phase artifacts (uneven bilinear weighting) but Apple ships the
+/// same pattern for the "More Space" Retina mode, so it's well-
+/// behaved at typical scales (1.25–2.0).
+fn scale_dim(d: u32, scale: f32) -> u32 {
+    ((d as f32) * scale).round().max(1.0) as u32
+}
+
 /// Handle an `INPUT_RESIZE` event from the plugin. Recreates the
 /// canvas IOSurface at the requested dims, republishes the new size
 /// in the SHM header, and tells CEF to re-query `view_rect` via
@@ -477,11 +487,14 @@ fn handle_resize(handler: &KspRenderHandlerInner, host: &cef::BrowserHost, evt: 
     }
     let (w, h) = (evt.x as u32, evt.y as u32);
     let render_scale = handler.render_scale();
-    let (paint_w, paint_h) = (w * render_scale, h * render_scale);
-    if render_scale == 1 {
+    let (paint_w, paint_h) = (scale_dim(w, render_scale), scale_dim(h, render_scale));
+    if render_scale == 1.0 {
         eprintln!("resize → {}x{}", w, h);
     } else {
-        eprintln!("resize → {}x{} (paint {}x{} @ {}x SS)", w, h, paint_w, paint_h, render_scale);
+        eprintln!(
+            "resize → {}x{} (paint {}x{} @ {:.2}x SS)",
+            w, h, paint_w, paint_h, render_scale
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -520,7 +533,7 @@ fn main() -> Result<()> {
     // path arg.
     let raw: Vec<String> = std::env::args().collect();
     let mut device_scale: f32 = 1.0;
-    let mut render_scale: u32 = 1;
+    let mut render_scale: f32 = 1.0;
     let mut gamedata: Option<PathBuf> = None;
     let mut entry: Option<String> = None;
     let mut positional: Vec<String> = Vec::with_capacity(raw.len());
@@ -533,12 +546,15 @@ fn main() -> Result<()> {
                 _ => eprintln!("--device-scale: ignoring invalid value {v:?}; using 1.0"),
             }
         } else if let Some(v) = arg.strip_prefix("--render-scale=") {
-            // Integer supersampling multiplier on top of device_scale.
-            // Clamped to [1, 4]: 4× is the GPU/memory ceiling beyond
-            // which CEF + Unity blit costs explode quadratically.
-            match v.parse::<u32>() {
-                Ok(n) if (1..=4).contains(&n) => render_scale = n,
-                _ => eprintln!("--render-scale: ignoring invalid value {v:?}; using 1"),
+            // Fractional supersampling multiplier on top of
+            // device_scale. Clamped to [1.0, 4.0]: 4× is the GPU /
+            // memory ceiling beyond which CEF + Unity blit costs
+            // explode quadratically. Useful values include 1.5 (a
+            // ~2.25× cost sweet spot) and 2.0 (clean integer
+            // downsample, ~4× cost).
+            match v.parse::<f32>() {
+                Ok(f) if f.is_finite() => render_scale = f.clamp(1.0, 4.0),
+                _ => eprintln!("--render-scale: ignoring invalid value {v:?}; using 1.0"),
             }
         } else if let Some(v) = arg.strip_prefix("--gamedata=") {
             gamedata = Some(PathBuf::from(v));
@@ -552,7 +568,7 @@ fn main() -> Result<()> {
         anyhow::bail!(
             "usage: dg-sidecar <session-id> [ws-url] \
              --gamedata=<path> --entry=<specifier> \
-             [--device-scale=<f>] [--render-scale=<u32>]"
+             [--device-scale=<f>] [--render-scale=<f>]"
         );
     }
     let gamedata = gamedata.ok_or_else(|| anyhow::anyhow!("missing --gamedata=<path>"))?;
@@ -567,7 +583,7 @@ fn main() -> Result<()> {
     // iteration (`just ui-dev`) doesn't pass it and falls back to the
     // simulated feed.
     let ws_url = positional.get(1);
-    eprintln!("device scale factor: {device_scale} · render scale: {render_scale}x");
+    eprintln!("device scale factor: {device_scale} · render scale: {render_scale:.2}x");
 
     let base_url = static_server::start(StaticServerConfig {
         gamedata: gamedata.clone(),
@@ -641,11 +657,11 @@ fn main() -> Result<()> {
     // reads source dims from the IOSurface directly via
     // DgHudNative_GetSourceSize, not from this SHM header, so the
     // brief startup mismatch is invisible.
-    let initial_paint_w = INITIAL_WIDTH * render_scale;
-    let initial_paint_h = INITIAL_HEIGHT * render_scale;
+    let initial_paint_w = scale_dim(INITIAL_WIDTH, render_scale);
+    let initial_paint_h = scale_dim(INITIAL_HEIGHT, render_scale);
     let shm_path = shm_path_for_session(session_id);
     eprintln!(
-        "creating shm {} ({}x{} window, {}x{} paint @ {}x SS + input ring)",
+        "creating shm {} ({}x{} window, {}x{} paint @ {:.2}x SS + input ring)",
         shm_path.display(),
         INITIAL_WIDTH,
         INITIAL_HEIGHT,
