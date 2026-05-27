@@ -52,6 +52,16 @@ namespace Dragonglass.Hud
         // frame so overrides registered there land before spawn).
         private static string _entrySpecifier = "@dragonglass/hud";
 
+        // Integer supersampling multiplier passed to the sidecar as
+        // `--render-scale=<n>`. Default 1 = off. Mods opt in via
+        // SetRenderScale(2) (or higher) during Startup.Instantly Awake
+        // to make CEF raster at N× the window resolution; the Unity
+        // blit downsamples bilinearly when stretching the SS texture
+        // into the screen-sized RawImage. The cost is real (4× CEF
+        // GPU work + 4× HUD texture memory at SS=2), so this is opt-in
+        // per mod rather than a default.
+        private static int _renderScale = 1;
+
         /// <summary>
         /// Override the import-map specifier the synthesized shell
         /// imports. Pass a bare specifier like "@nova/hud" or
@@ -67,6 +77,30 @@ namespace Dragonglass.Hud
             {
                 _entrySpecifier = specifier;
             }
+        }
+
+        /// <summary>
+        /// Set the CEF render-scale multiplier on top of the native
+        /// device scale. <paramref name="scale"/> = 2 makes CEF raster
+        /// at 2× the window resolution (4× pixels), recovering glyph
+        /// crispness lost to CEF's grayscale anti-aliasing — subpixel
+        /// AA is unreachable through Unity's offscreen-then-composite
+        /// pipeline regardless of OS. Clamped to [1, 4]. Must be
+        /// called during Awake of a Startup.Instantly KSPAddon, same
+        /// timing constraint as OverrideEntry: sidecar spawn is
+        /// deferred one frame past Instantly. Last-writer-wins.
+        ///
+        /// Cost scales quadratically with the multiplier: at 2×,
+        /// expect 4× the CEF GPU rasterisation cost and 4× the HUD
+        /// texture memory (an extra ~100 MB at 1920×1080, ~400 MB at
+        /// 4K). The win is text and SVG that survive grayscale AA
+        /// without thickening or font swaps.
+        /// </summary>
+        public static void SetRenderScale(int scale)
+        {
+            if (scale < 1) scale = 1;
+            if (scale > 4) scale = 4;
+            _renderScale = scale;
         }
 
         private static readonly object Lock = new object();
@@ -158,7 +192,9 @@ namespace Dragonglass.Hud
                             + " --entry=" + _entrySpecifier
                             + " --device-scale=" +
                             deviceScale.ToString("0.###",
-                                System.Globalization.CultureInfo.InvariantCulture),
+                                System.Globalization.CultureInfo.InvariantCulture)
+                            + " --render-scale=" +
+                            _renderScale.ToString(System.Globalization.CultureInfo.InvariantCulture),
                         UseShellExecute = false,
                         RedirectStandardOutput = true,
                         RedirectStandardError = true,

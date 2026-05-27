@@ -69,6 +69,17 @@ pub struct KspRenderHandlerInner {
     /// page: 1.0 → 1x, 2.0 → Retina/hi-DPI Windows. Set once at
     /// sidecar launch from the `--device-scale` CLI flag.
     device_scale_bits: Arc<AtomicU32>,
+    /// Integer supersampling multiplier on top of `device_scale`. CEF
+    /// is told the effective `device_scale_factor` is
+    /// `device_scale * render_scale`, so it paints at that resolution
+    /// — `render_scale=2` produces a 4× pixel paint that the Unity
+    /// blit downsamples bilinearly when stretching the SS texture into
+    /// the screen-sized RawImage. Used to recover the lost-subpixel-AA
+    /// glyph crispness in CEF's grayscale-AA pipeline on macOS.
+    /// `view_rect` is NOT affected — the page lays out at the same
+    /// DIP size; it just sees a denser-than-physical DPR. Set once at
+    /// sidecar launch from the `--render-scale` CLI flag; 1 = off.
+    render_scale: u32,
     writer: Arc<Mutex<ShmWriter>>,
     frame_counter: Arc<AtomicU64>,
     /// Most recently observed IOSurfaceID from `on_accelerated_paint`.
@@ -94,13 +105,14 @@ pub struct KspRenderHandlerInner {
 }
 
 impl KspRenderHandlerInner {
-    pub fn new(writer: ShmWriter, device_scale: f32) -> Self {
+    pub fn new(writer: ShmWriter, device_scale: f32, render_scale: u32) -> Self {
         let width = writer.width();
         let height = writer.height();
         Self {
             width: Arc::new(AtomicU32::new(width)),
             height: Arc::new(AtomicU32::new(height)),
             device_scale_bits: Arc::new(AtomicU32::new(device_scale.to_bits())),
+            render_scale: render_scale.max(1),
             writer: Arc::new(Mutex::new(writer)),
             frame_counter: Arc::new(AtomicU64::new(0)),
             last_io_surface_id: Arc::new(AtomicU32::new(0)),
@@ -118,6 +130,15 @@ impl KspRenderHandlerInner {
     /// coords from the plugin into DIP for CEF.
     pub fn device_scale(&self) -> f32 {
         f32::from_bits(self.device_scale_bits.load(Ordering::Acquire))
+    }
+
+    /// Integer supersampling multiplier (≥ 1). Used by the main loop's
+    /// resize handler to scale the IOSurface / D3D11 canvas bridge
+    /// dimensions up, and by `screen_info` to inflate the
+    /// `device_scale_factor` reported to CEF so it rasters at the
+    /// higher density.
+    pub fn render_scale(&self) -> u32 {
+        self.render_scale
     }
 
     /// Attach (or replace) the mach-port bridge that ships IOSurface
@@ -209,21 +230,43 @@ wrap_render_handler! {
         /// page as `window.devicePixelRatio`. Returning 1 tells CEF
         /// we supplied valid data; 0 would make it fall back to its
         /// own default (1.0), defeating hi-DPI.
+        ///
+        /// Supersampling: the reported scale is `device × render`. CEF
+        /// computes its physical paint size as `view_rect × this
+        /// scale`, so reporting (e.g.) 2× with render_scale=2 makes
+        /// CEF raster at 4× the native paint size. The page lays out
+        /// at the same DIP canvas (`view_rect` is unchanged), but sees
+        /// a denser DPR — text and SVG render at the supersampled
+        /// resolution, and the Unity blit downsamples bilinearly when
+        /// the SS texture is stretched into the screen-sized RawImage.
         fn screen_info(
             &self,
             _browser: Option<&mut Browser>,
             screen_info: Option<&mut ScreenInfo>,
         ) -> ::std::os::raw::c_int {
             let Some(info) = screen_info else { return 0 };
-            let scale = self.handler.device_scale().max(0.1);
-            info.device_scale_factor = scale;
+            // The reported `device_scale_factor` is the LEVER that
+            // tells CEF how dense to raster — paint size =
+            // view_rect × this. We multiply in render_scale here so
+            // CEF supersamples, while keeping the rect itself in the
+            // same DIP space the page has always seen.
+            let native_scale = self.handler.device_scale().max(0.1);
+            info.device_scale_factor = native_scale
+                * self.handler.render_scale() as f32;
+            // The DIP rect reported to the page MUST use only the
+            // native scale — using the inflated scale here would
+            // shrink window.screen.{width,height} by render_scale and
+            // the page would lay out at the wrong size. Page-side DPR
+            // arithmetic still works because CEF intermediates every
+            // pixel; the page never compares against the actual
+            // physical screen.
             let w = self.handler.width.load(Ordering::Acquire) as f32;
             let h = self.handler.height.load(Ordering::Acquire) as f32;
             let rect = Rect {
                 x: 0,
                 y: 0,
-                width: (w / scale).round() as _,
-                height: (h / scale).round() as _,
+                width: (w / native_scale).round() as _,
+                height: (h / native_scale).round() as _,
             };
             info.rect = rect.clone();
             info.available_rect = rect;

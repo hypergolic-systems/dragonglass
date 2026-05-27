@@ -100,7 +100,15 @@ namespace Dragonglass.Hud
                     ? TextureFormat.BGRA32
                     : TextureFormat.RGBA32;
             _texture = new Texture2D(width, height, fmt, mipChain: false, linear: false);
-            _texture.filterMode = FilterMode.Point;
+            // Bilinear, not Point: when the sidecar supersamples (CEF
+            // raster at N× the window resolution via SidecarHost.
+            // SetRenderScale), the source texture is larger than the
+            // screen rect the RawImage stretches into. Bilinear
+            // sampling produces a clean 2-tap box-equivalent
+            // downsample for the common SS=2 case, recovering glyph
+            // crispness that grayscale AA leaves on the table.
+            // Harmless at SS=1 (sample points fall on texel centres).
+            _texture.filterMode = FilterMode.Bilinear;
             _texture.wrapMode = TextureWrapMode.Clamp;
 
             _rawImage = _imageGo.AddComponent<RawImage>();

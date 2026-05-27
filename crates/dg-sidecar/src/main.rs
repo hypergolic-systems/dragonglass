@@ -464,16 +464,28 @@ fn push_nav_chunk(buf: &mut Vec<u8>, evt: &InputEvent, expected: usize) {
 /// `was_resized`. Order matters: the new canvas bridge + atomics land
 /// first so the next `on_accelerated_paint` writes into a surface
 /// that's already at the new size.
+///
+/// The plugin sends physical *window* dimensions. The IOSurface +
+/// SHM size are scaled up by `render_scale` so CEF has room to
+/// supersample into; `handler.set_size` stores the window dims so
+/// `view_rect` (which divides by `device_scale` to produce DIP) keeps
+/// reporting the same DIP the page has always seen.
 fn handle_resize(handler: &KspRenderHandlerInner, host: &cef::BrowserHost, evt: InputEvent) {
     if evt.x <= 0 || evt.y <= 0 {
         eprintln!("resize: ignoring invalid dims {}x{}", evt.x, evt.y);
         return;
     }
     let (w, h) = (evt.x as u32, evt.y as u32);
-    eprintln!("resize → {}x{}", w, h);
+    let render_scale = handler.render_scale();
+    let (paint_w, paint_h) = (w * render_scale, h * render_scale);
+    if render_scale == 1 {
+        eprintln!("resize → {}x{}", w, h);
+    } else {
+        eprintln!("resize → {}x{} (paint {}x{} @ {}x SS)", w, h, paint_w, paint_h, render_scale);
+    }
 
     #[cfg(target_os = "macos")]
-    match dg_gpu::IOSurfaceBridge::create(w, h) {
+    match dg_gpu::IOSurfaceBridge::create(paint_w, paint_h) {
         Ok(bridge) => handler.set_io_surface_bridge(bridge),
         Err(e) => {
             eprintln!("resize: bridge recreate failed: {} — keeping old bridge", e);
@@ -482,7 +494,7 @@ fn handle_resize(handler: &KspRenderHandlerInner, host: &cef::BrowserHost, evt: 
     }
 
     #[cfg(target_os = "windows")]
-    match dg_gpu::D3D11Bridge::create(w, h) {
+    match dg_gpu::D3D11Bridge::create(paint_w, paint_h) {
         Ok(bridge) => handler.set_d3d11_bridge(bridge),
         Err(e) => {
             eprintln!("resize: bridge recreate failed: {} — keeping old bridge", e);
@@ -493,7 +505,7 @@ fn handle_resize(handler: &KspRenderHandlerInner, host: &cef::BrowserHost, evt: 
     handler.set_size(w, h);
 
     if let Ok(mut writer) = handler.writer().lock() {
-        writer.set_dimensions(w, h);
+        writer.set_dimensions(paint_w, paint_h);
     }
 
     host.was_resized();
@@ -502,11 +514,13 @@ fn handle_resize(handler: &KspRenderHandlerInner, host: &cef::BrowserHost, evt: 
 fn main() -> Result<()> {
     // CLI: positional `<session-id> [ws-url]`, plus required flags
     // `--gamedata=<path>` and `--entry=<specifier>`, and optional
-    // `--device-scale=<f>`. The C# plugin assembles these in
-    // `SidecarHost.EnsureRunning`. The Dragonglass runtime lives at
-    // `<gamedata>/Dragonglass_Hud/UI/`; no separate path arg.
+    // `--device-scale=<f>` and `--render-scale=<u32>`. The C# plugin
+    // assembles these in `SidecarHost.EnsureRunning`. The Dragonglass
+    // runtime lives at `<gamedata>/Dragonglass_Hud/UI/`; no separate
+    // path arg.
     let raw: Vec<String> = std::env::args().collect();
     let mut device_scale: f32 = 1.0;
+    let mut render_scale: u32 = 1;
     let mut gamedata: Option<PathBuf> = None;
     let mut entry: Option<String> = None;
     let mut positional: Vec<String> = Vec::with_capacity(raw.len());
@@ -517,6 +531,14 @@ fn main() -> Result<()> {
                     device_scale = f.clamp(0.5, 3.0);
                 }
                 _ => eprintln!("--device-scale: ignoring invalid value {v:?}; using 1.0"),
+            }
+        } else if let Some(v) = arg.strip_prefix("--render-scale=") {
+            // Integer supersampling multiplier on top of device_scale.
+            // Clamped to [1, 4]: 4× is the GPU/memory ceiling beyond
+            // which CEF + Unity blit costs explode quadratically.
+            match v.parse::<u32>() {
+                Ok(n) if (1..=4).contains(&n) => render_scale = n,
+                _ => eprintln!("--render-scale: ignoring invalid value {v:?}; using 1"),
             }
         } else if let Some(v) = arg.strip_prefix("--gamedata=") {
             gamedata = Some(PathBuf::from(v));
@@ -529,7 +551,8 @@ fn main() -> Result<()> {
     if positional.is_empty() {
         anyhow::bail!(
             "usage: dg-sidecar <session-id> [ws-url] \
-             --gamedata=<path> --entry=<specifier> [--device-scale=<f>]"
+             --gamedata=<path> --entry=<specifier> \
+             [--device-scale=<f>] [--render-scale=<u32>]"
         );
     }
     let gamedata = gamedata.ok_or_else(|| anyhow::anyhow!("missing --gamedata=<path>"))?;
@@ -544,7 +567,7 @@ fn main() -> Result<()> {
     // iteration (`just ui-dev`) doesn't pass it and falls back to the
     // simulated feed.
     let ws_url = positional.get(1);
-    eprintln!("device scale factor: {device_scale}");
+    eprintln!("device scale factor: {device_scale} · render scale: {render_scale}x");
 
     let base_url = static_server::start(StaticServerConfig {
         gamedata: gamedata.clone(),
@@ -606,12 +629,29 @@ fn main() -> Result<()> {
     dg_sidecar::mac::setup_application();
 
     // --- Shared memory (4096 bytes: 128-byte header + input ring) ---
+    //
+    // SHM header is initialised at window dims because
+    // `KspRenderHandlerInner::new` seeds its width/height atomics from
+    // `writer.width()/height()`, and those atomics MUST hold the
+    // window-DIP-derivable size (view_rect divides them by
+    // device_scale to produce the page's CSS canvas). The IOSurface
+    // is then created at `window × render_scale` so CEF has room to
+    // supersample into. The first INPUT_RESIZE from the plugin
+    // updates set_dimensions to the SS paint size; the C# plugin
+    // reads source dims from the IOSurface directly via
+    // DgHudNative_GetSourceSize, not from this SHM header, so the
+    // brief startup mismatch is invisible.
+    let initial_paint_w = INITIAL_WIDTH * render_scale;
+    let initial_paint_h = INITIAL_HEIGHT * render_scale;
     let shm_path = shm_path_for_session(session_id);
     eprintln!(
-        "creating shm {} ({}x{} initial + input ring)",
+        "creating shm {} ({}x{} window, {}x{} paint @ {}x SS + input ring)",
         shm_path.display(),
         INITIAL_WIDTH,
-        INITIAL_HEIGHT
+        INITIAL_HEIGHT,
+        initial_paint_w,
+        initial_paint_h,
+        render_scale
     );
     let writer = ShmWriter::create(&shm_path, INITIAL_WIDTH, INITIAL_HEIGHT)
         .map_err(|e| anyhow::anyhow!("ShmWriter::create failed: {e}"))?;
@@ -624,11 +664,11 @@ fn main() -> Result<()> {
     let browser_slot: BrowserSlot = Arc::new(Mutex::new(None));
 
     // --- Build CEF tree ---
-    let render_inner = KspRenderHandlerInner::new(writer, device_scale);
+    let render_inner = KspRenderHandlerInner::new(writer, device_scale, render_scale);
 
     #[cfg(target_os = "macos")]
     {
-        match dg_gpu::IOSurfaceBridge::create(INITIAL_WIDTH, INITIAL_HEIGHT) {
+        match dg_gpu::IOSurfaceBridge::create(initial_paint_w, initial_paint_h) {
             Ok(bridge) => render_inner.set_io_surface_bridge(bridge),
             Err(e) => {
                 eprintln!("canvas bridge init failed: {} — zero-copy disabled", e);
@@ -638,7 +678,7 @@ fn main() -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        match dg_gpu::D3D11Bridge::create(INITIAL_WIDTH, INITIAL_HEIGHT) {
+        match dg_gpu::D3D11Bridge::create(initial_paint_w, initial_paint_h) {
             Ok(bridge) => render_inner.set_d3d11_bridge(bridge),
             Err(e) => {
                 eprintln!("d3d11 bridge init failed: {} — zero-copy disabled", e);
