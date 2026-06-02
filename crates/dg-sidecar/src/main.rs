@@ -282,17 +282,21 @@ fn mac_character_for(_windows_vk: i32) -> Option<u16> {
 /// render handler / canvas bridge for resize, the cross-slot URL
 /// accumulator and browser handle for navigate).
 ///
-/// Coordinate space. The plugin writes mouse coords in **physical
-/// pixels** (Unity's Screen.width / Input.mousePosition, mapped into
-/// the overlay's physical extent — which matches the CEF viewport
-/// size we tell the plugin on resize). But CEF's OSR input API
-/// expects **DIP / CSS pixels**, because we divide physical dims by
-/// `device_scale_factor` in `view_rect` / `screen_info` so the page
-/// sees a DIP-sized canvas with a `devicePixelRatio` equal to the
-/// scale. So we divide the incoming physical coords by the scale
-/// factor before handing them to CEF — without this, on a 2× Retina
-/// display every click lands at 2× the cursor's actual DIP position
-/// and routes to an element off-screen (or nothing at all).
+/// Coordinate space. The plugin writes mouse coords in **paint
+/// pixels** — Unity's `Input.mousePosition` mapped into the overlay's
+/// extent, which the plugin sizes to the IOSurface we publish. That
+/// surface is `window × render_scale` when supersampling is on, so the
+/// incoming coords already carry the render-scale factor (the plugin
+/// needs them in this space to alpha-hit-test the supersampled
+/// surface). CEF's OSR input API expects **DIP / CSS pixels**, and CEF
+/// derives its physical paint from `view_rect × device_scale_factor`
+/// where `device_scale_factor = native_scale × render_scale` (see
+/// `screen_info`). So we divide the incoming paint coords by that same
+/// full factor — `device_scale` already folds in `render_scale` at the
+/// call site. Without the render-scale term, a 2× supersample lands
+/// every click at 2× the cursor's true DIP position, off-screen or on
+/// the wrong element; without the native term, the same happens on a
+/// 2× Retina display.
 fn inject_input_event(host: &cef::BrowserHost, evt: InputEvent, device_scale: f32) {
     use dg_shm::layout::{
         CLICK_COUNT_SHIFT, INPUT_BTN_LEFT, INPUT_BTN_MIDDLE, INPUT_BTN_RIGHT, INPUT_KEY_CHAR,
@@ -786,7 +790,12 @@ fn main() -> Result<()> {
                     use dg_shm::layout::{
                         INPUT_NAVIGATE, INPUT_NAVIGATE_CHUNK, INPUT_RESIZE, MAX_NAV_URL_BYTES,
                     };
-                    let device_scale = render_inner_main.device_scale();
+                    // Full device_scale_factor CEF rasters at — native
+                    // device scale × supersample. Mouse coords arrive in
+                    // paint pixels (window × render_scale), so injection
+                    // must divide by this combined factor to reach DIP.
+                    let device_scale =
+                        render_inner_main.device_scale() * render_inner_main.render_scale();
                     input_ring.drain(|evt| match evt.kind {
                         INPUT_RESIZE => {
                             nav = None;
