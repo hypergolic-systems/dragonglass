@@ -90,10 +90,7 @@ namespace Dragonglass.Hud
             // cases where the setting got cleared.
             Application.runInBackground = true;
 
-            // Install Harmony patches that suppress stock Flight UI
-            // elements Dragonglass replaces (navball, MET clock,
-            // altimeter, vertical-speed, speed readout, trim gauges).
-            // See StockUiHider.cs.
+            // Install Harmony patches
             new Harmony("net.alxandria.dragonglass.hud")
                 .PatchAll(Assembly.GetExecutingAssembly());
 
