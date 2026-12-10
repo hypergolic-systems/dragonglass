@@ -446,6 +446,30 @@ install ksp_path: dist-telemetry dist-hud
 
     echo "Installed → $ksp/GameData/Dragonglass_{Telemetry,Hud}"
 
+# Install only the managed plugins (Telemetry + Hud + Harmony): no UI
+# bundle, native plugin or sidecar. This is all a headless KSP
+# (-batchmode -nographics, e.g. a Linux test box) can use — the HUD
+# detects that it can't render and stays inert (HudRuntime) while
+# telemetry and the managed API keep working. Also the only install
+# path on hosts we don't build a sidecar for.
+#   just install-headless ~/games/KSP
+install-headless ksp_path: (mod-build "Release")
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ksp="{{ksp_path}}"
+    if [ ! -d "$ksp/GameData" ]; then
+        echo "error: KSP GameData directory not found: $ksp/GameData" >&2
+        exit 1
+    fi
+    rm -rf "$ksp/GameData/Dragonglass_Telemetry" "$ksp/GameData/Dragonglass_Hud"
+    mkdir -p "$ksp/GameData/Dragonglass_Telemetry/Plugins" "$ksp/GameData/Dragonglass_Hud/Plugins"
+    cp mod/Dragonglass.Telemetry/build/Dragonglass.Telemetry.dll "$ksp/GameData/Dragonglass_Telemetry/Plugins/"
+    cp mod/Dragonglass.Hud/build/Dragonglass.Hud.dll             "$ksp/GameData/Dragonglass_Hud/Plugins/"
+    cp mod/Dragonglass.Hud/build/0Harmony.dll                    "$ksp/GameData/Dragonglass_Hud/Plugins/"
+    cp LICENSE "$ksp/GameData/Dragonglass_Telemetry/"
+    cp LICENSE "$ksp/GameData/Dragonglass_Hud/"
+    echo "Installed (managed only) → $ksp/GameData/Dragonglass_{Telemetry,Hud}"
+
 # --- All ---
 
 build: ui-build sidecar-bundle mod-build native-build-darwin

@@ -75,6 +75,7 @@ namespace Dragonglass.Hud
         // the time our Update sees the mask, it's already down again,
         // and the stale CEF blit would leak through otherwise.
         private bool _sceneTransitioning;
+        private bool _sceneEventsHooked;
 
         private void Awake()
         {
@@ -83,6 +84,24 @@ namespace Dragonglass.Hud
             // The UI app decides per-scene what to render.
             DontDestroyOnLoad(gameObject);
 
+            // Install Harmony patches. These are capability-gated
+            // intercepts that talk to Dragonglass.Telemetry, not to
+            // the renderer, so they go in whether or not there is a
+            // HUD: a telemetry client attached to a headless KSP can
+            // declare capabilities and see the same events.
+            new Harmony("net.alxandria.dragonglass.hud")
+                .PatchAll(Assembly.GetExecutingAssembly());
+
+            // Headless KSP or no usable native plugin (HudRuntime
+            // logged which, once, at startup). Disabling here means
+            // Unity never calls Start or Update: no overlay canvas,
+            // no shm polling, no input forwarding.
+            if (!HudRuntime.Active)
+            {
+                enabled = false;
+                return;
+            }
+
             // Keep Update() ticking when the KSP window loses focus so
             // the zero-copy blit pipeline (which only advances inside
             // Update) doesn't freeze while the user is in another app.
@@ -90,12 +109,9 @@ namespace Dragonglass.Hud
             // cases where the setting got cleared.
             Application.runInBackground = true;
 
-            // Install Harmony patches
-            new Harmony("net.alxandria.dragonglass.hud")
-                .PatchAll(Assembly.GetExecutingAssembly());
-
             GameEvents.onGameSceneLoadRequested.Add(OnSceneLoadRequested);
             GameEvents.onLevelWasLoadedGUIReady.Add(OnSceneGuiReady);
+            _sceneEventsHooked = true;
         }
 
         private void OnSceneLoadRequested(GameScenes scene)
@@ -206,22 +222,18 @@ namespace Dragonglass.Hud
             }
             catch (System.Exception e)
             {
+                // Without a canvas there is nothing for Update to
+                // drive; stop here instead of ticking a half-built
+                // pipeline every frame.
                 Debug.LogError(LogPrefix + "overlay init failed: " + e);
+                enabled = false;
                 return;
             }
 
-            int backend = 0;
-            string probeErr;
-            if (NativeBridge.TryProbe(SystemInfo.graphicsDeviceType, out probeErr, out backend))
-            {
-                _zeroCopyBackend = backend;
-                _renderEventFunc = NativeBridge.DgHudNative_GetRenderEventFunc();
-            }
-            else
-            {
-                Debug.LogError(LogPrefix + "native probe failed: " + probeErr);
-                return;
-            }
+            // HudRuntime already probed the native plugin at startup;
+            // we only get here when that succeeded.
+            _zeroCopyBackend = HudRuntime.Backend;
+            _renderEventFunc = NativeBridge.DgHudNative_GetRenderEventFunc();
 
             // First shm open attempt. If the sidecar is still booting
             // this will fail; Update() retries on a timer until the
@@ -964,8 +976,12 @@ namespace Dragonglass.Hud
 
         private void OnDestroy()
         {
-            GameEvents.onGameSceneLoadRequested.Remove(OnSceneLoadRequested);
-            GameEvents.onLevelWasLoadedGUIReady.Remove(OnSceneGuiReady);
+            if (_sceneEventsHooked)
+            {
+                GameEvents.onGameSceneLoadRequested.Remove(OnSceneLoadRequested);
+                GameEvents.onLevelWasLoadedGUIReady.Remove(OnSceneGuiReady);
+                _sceneEventsHooked = false;
+            }
 
             // Drop the KSP keyboard lock if we were holding it —
             // otherwise the lock leaks across scene unload and KSP

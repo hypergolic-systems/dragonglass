@@ -32,6 +32,13 @@ Three languages, three build systems, one monorepo:
 - `@dragonglass/hud` — Boot shell. Wraps `DragonglassRoot` (mounts the punch-through provider) and routes via `SceneMapTopic` + `VirtualSceneTopic`. Renders nothing on its own.
 - `@dragonglass/workbench` — Experimentation app (not shipped).
 
+### Headless mode
+
+`HudRuntime` (`mod/Dragonglass.Hud/src/HudRuntime.cs`) decides once at startup whether the HUD can run: not when `DRAGONGLASS_HEADLESS` is set, the graphics device is `Null` (`-nographics`), KSP is in batch mode, or the native plugin can't be probed. When inactive it logs one `HUD disabled: <reason>` line, the sidecar is never spawned, `DragonglassHudAddon` / `PortraitCapture` disable themselves, and every `NativeBridge` / `SidecarHost` call is a no-op — so mods built against the managed API run unchanged. `Dragonglass.Telemetry` is independent of all this and stays up (WebSocket on `127.0.0.1:8787`), which is what KSP-in-the-loop tests attach to.
+
+- New code that touches the native plugin or the sidecar goes through `NativeBridge` / `SidecarHost` (already guarded) or checks `HudRuntime.Active` — never a bare `[DllImport("DgHudNative")]` or a try/catch around a per-frame call.
+- `just install-headless <ksp-path>` installs just the managed DLLs; there is no Linux sidecar or native plugin.
+
 ## Build
 
 Requires: `just`, `cargo`, `dotnet`, `npm` (Xcode CLT on macOS).
@@ -46,6 +53,7 @@ just mod-build              # dotnet build
 just native-build-darwin    # macOS native plugin (DgHudNative.bundle)
 just native-build-windows   # Windows native plugin (DgHudNative.dll)
 just install <ksp-path>     # build + install into a KSP directory (auto-detects host platform)
+just install-headless <ksp-path>  # managed DLLs only (headless KSP / Linux test box)
 ```
 
 ## IPC

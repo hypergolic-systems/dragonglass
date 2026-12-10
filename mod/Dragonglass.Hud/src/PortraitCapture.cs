@@ -61,6 +61,14 @@ namespace Dragonglass.Hud
         private readonly HashSet<uint> _seenThisFrame = new HashSet<uint>();
         private readonly List<uint> _toRemove = new List<uint>();
 
+        private void Awake()
+        {
+            // No HUD to punch portraits through (headless KSP, or no
+            // native plugin): skip Start/Update entirely rather than
+            // read back render textures nobody will see.
+            if (!HudRuntime.Active) enabled = false;
+        }
+
         private void Start()
         {
             _readbackTex = new Texture2D(PortraitSize, PortraitSize, TextureFormat.RGBA32, mipChain: false, linear: false);

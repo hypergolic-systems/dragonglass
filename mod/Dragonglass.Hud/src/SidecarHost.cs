@@ -130,10 +130,12 @@ namespace Dragonglass.Hud
         /// <summary>
         /// Idempotent: spawn the sidecar if we haven't already and no
         /// other process is already listening on the sidecar port.
-        /// Safe to call from any addon's Start().
+        /// Safe to call from any addon's Start(). Does nothing in a
+        /// session where <see cref="HudRuntime.Active"/> is false.
         /// </summary>
         public static void EnsureRunning()
         {
+            if (!HudRuntime.Active) return;
             lock (Lock)
             {
                 if (!_quitHookInstalled)
@@ -243,10 +245,12 @@ namespace Dragonglass.Hud
         /// sidecar input ring; safe to call from any KSP thread the
         /// addon's Update() runs on. Returns false if the URL was
         /// rejected (empty, too long, ring full) or the sidecar isn't
-        /// connected yet.
+        /// connected yet — which is always the case in a session
+        /// where <see cref="HudRuntime.Active"/> is false.
         /// </summary>
         public static bool NavigateTo(string url)
         {
+            if (!HudRuntime.Active) return false;
             ShmReader reader;
             lock (Lock)
             {
