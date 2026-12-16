@@ -56,6 +56,30 @@ fn spawn_parent_watchdog() {
         .expect("spawn parent-watchdog thread");
 }
 
+#[cfg(target_os = "linux")]
+fn spawn_parent_watchdog() {
+    let original_parent = unsafe { libc::getppid() };
+    // Ask the Linux kernel to send SIGTERM the instant KSP dies (even on SIGKILL).
+    unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+    }
+    // Close the race window if our parent died before prctl() ran.
+    if unsafe { libc::getppid() } != original_parent {
+        std::process::exit(0);
+    }
+    // Fallback poll in case a subreaper/container masks PDEATHSIG.
+    std::thread::Builder::new()
+        .name("parent-watchdog".into())
+        .spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let ppid = unsafe { libc::getppid() };
+            if ppid != original_parent {
+                std::process::exit(0);
+            }
+        })
+        .expect("spawn parent-watchdog thread");
+}
+
 // The static server lives in `dg_sidecar::static_server`. It composes
 // a synthesized shell HTML at `/`, an import map covering core
 // runtime ESM bundles, and per-mod URL prefixes for any
@@ -185,7 +209,115 @@ fn native_key_code_for(windows_vk: i32) -> i32 {
     windows_vk
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+fn native_key_code_for(windows_vk: i32) -> i32 {
+    // Windows VK → X11 hardware keycode (evdev keycode + 8, standard PC-105
+    // XKB layout). Matches the plugin's `PolledKeyCodes` set so Chromium's
+    // Linux/Aura key conversion populates `KeyboardEvent.code` and routes
+    // editing/navigation keys cleanly.
+    match windows_vk {
+        0x08 => 22,  // VK_BACK -> BackSpace
+        0x09 => 23,  // VK_TAB
+        0x0D => 36,  // VK_RETURN
+        0x10 => 50,  // VK_SHIFT (Shift_L)
+        0x11 => 37,  // VK_CONTROL (Control_L)
+        0x12 => 64,  // VK_MENU (Alt_L)
+        0x13 => 127, // VK_PAUSE
+        0x14 => 66,  // VK_CAPITAL (Caps_Lock)
+        0x1B => 9,   // VK_ESCAPE
+        0x20 => 65,  // VK_SPACE
+        0x21 => 112, // VK_PRIOR (Page_Up)
+        0x22 => 117, // VK_NEXT (Page_Down)
+        0x23 => 115, // VK_END
+        0x24 => 110, // VK_HOME
+        0x25 => 113, // VK_LEFT
+        0x26 => 111, // VK_UP
+        0x27 => 114, // VK_RIGHT
+        0x28 => 116, // VK_DOWN
+        0x2D => 118, // VK_INSERT
+        0x2E => 119, // VK_DELETE
+        0x30 => 19,  // 0
+        0x31 => 10,  // 1
+        0x32 => 11,  // 2
+        0x33 => 12,  // 3
+        0x34 => 13,  // 4
+        0x35 => 14,  // 5
+        0x36 => 15,  // 6
+        0x37 => 16,  // 7
+        0x38 => 17,  // 8
+        0x39 => 18,  // 9
+        0x41 => 38,  // A
+        0x42 => 56,  // B
+        0x43 => 54,  // C
+        0x44 => 40,  // D
+        0x45 => 26,  // E
+        0x46 => 41,  // F
+        0x47 => 42,  // G
+        0x48 => 43,  // H
+        0x49 => 31,  // I
+        0x4A => 44,  // J
+        0x4B => 45,  // K
+        0x4C => 46,  // L
+        0x4D => 58,  // M
+        0x4E => 57,  // N
+        0x4F => 32,  // O
+        0x50 => 33,  // P
+        0x51 => 24,  // Q
+        0x52 => 27,  // R
+        0x53 => 39,  // S
+        0x54 => 28,  // T
+        0x55 => 30,  // U
+        0x56 => 55,  // V
+        0x57 => 25,  // W
+        0x58 => 53,  // X
+        0x59 => 29,  // Y
+        0x5A => 52,  // Z
+        0x5B => 133, // VK_LWIN (Super_L)
+        0x5C => 134, // VK_RWIN (Super_R)
+        0x60 => 90,  // KP_0
+        0x61 => 87,  // KP_1
+        0x62 => 88,  // KP_2
+        0x63 => 89,  // KP_3
+        0x64 => 83,  // KP_4
+        0x65 => 84,  // KP_5
+        0x66 => 85,  // KP_6
+        0x67 => 79,  // KP_7
+        0x68 => 80,  // KP_8
+        0x69 => 81,  // KP_9
+        0x70 => 67,  // F1
+        0x71 => 68,  // F2
+        0x72 => 69,  // F3
+        0x73 => 70,  // F4
+        0x74 => 71,  // F5
+        0x75 => 72,  // F6
+        0x76 => 73,  // F7
+        0x77 => 74,  // F8
+        0x78 => 75,  // F9
+        0x79 => 76,  // F10
+        0x7A => 95,  // F11
+        0x7B => 96,  // F12
+        0xA0 => 50,  // VK_LSHIFT
+        0xA1 => 62,  // VK_RSHIFT
+        0xA2 => 37,  // VK_LCONTROL
+        0xA3 => 105, // VK_RCONTROL
+        0xA4 => 64,  // VK_LMENU
+        0xA5 => 108, // VK_RMENU
+        0xBA => 47,  // ;:
+        0xBB => 21,  // =+
+        0xBC => 59,  // ,<
+        0xBD => 20,  // -_
+        0xBE => 60,  // .>
+        0xBF => 61,  // /?
+        0xC0 => 49,  // `~
+        0xDB => 34,  // [{
+        0xDC => 51,  // \|
+        0xDD => 35,  // ]}
+        0xDE => 48,  // '"
+        _ => 0,
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn native_key_code_for(_windows_vk: i32) -> i32 {
     0
 }
@@ -484,7 +616,12 @@ fn scale_dim(d: u32, scale: f32) -> u32 {
 /// supersample into; `handler.set_size` stores the window dims so
 /// `view_rect` (which divides by `device_scale` to produce DIP) keeps
 /// reporting the same DIP the page has always seen.
-fn handle_resize(handler: &KspRenderHandlerInner, host: &cef::BrowserHost, evt: InputEvent) {
+fn handle_resize(
+    handler: &KspRenderHandlerInner,
+    host: &cef::BrowserHost,
+    evt: InputEvent,
+    #[cfg(target_os = "linux")] canvas_server: Option<&dg_gpu::CanvasServer>,
+) {
     if evt.x <= 0 || evt.y <= 0 {
         eprintln!("resize: ignoring invalid dims {}x{}", evt.x, evt.y);
         return;
@@ -516,6 +653,29 @@ fn handle_resize(handler: &KspRenderHandlerInner, host: &cef::BrowserHost, evt: 
         Err(e) => {
             eprintln!("resize: bridge recreate failed: {} — keeping old bridge", e);
             return;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let pinned_uuid = canvas_server.and_then(|s| s.pinned_uuid());
+        match dg_gpu::VulkanBridge::create(paint_w, paint_h, pinned_uuid) {
+            Ok(bridge) => match bridge.export_canvas_fd() {
+                Ok(fd) => {
+                    if let Some(srv) = canvas_server {
+                        srv.publish_canvas(bridge.descriptor(), fd);
+                    }
+                    handler.set_vulkan_bridge(bridge);
+                }
+                Err(e) => {
+                    eprintln!("resize: export_canvas_fd failed: {e} — keeping old bridge");
+                    return;
+                }
+            },
+            Err(e) => {
+                eprintln!("resize: vulkan bridge recreate failed: {e} — keeping old bridge");
+                return;
+            }
         }
     }
 
@@ -642,7 +802,7 @@ fn main() -> Result<()> {
 
     eprintln!("main process starting");
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     spawn_parent_watchdog();
 
     #[cfg(target_os = "macos")]
@@ -706,6 +866,36 @@ fn main() -> Result<()> {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    let canvas_server = {
+        let sock_path = dg_gpu::canvas_socket_path(session_id);
+        let srv = match dg_gpu::CanvasServer::bind(&sock_path) {
+            Ok(s) => {
+                eprintln!("canvas IPC server listening → {}", sock_path.display());
+                Some(s)
+            }
+            Err(e) => {
+                eprintln!("canvas IPC server bind failed ({}): {e}", sock_path.display());
+                None
+            }
+        };
+        match dg_gpu::VulkanBridge::create(initial_paint_w, initial_paint_h, None) {
+            Ok(bridge) => match bridge.export_canvas_fd() {
+                Ok(fd) => {
+                    if let Some(ref s) = srv {
+                        s.publish_canvas(bridge.descriptor(), fd);
+                    }
+                    render_inner.set_vulkan_bridge(bridge);
+                }
+                Err(e) => eprintln!("vulkan export_canvas_fd failed: {e}"),
+            },
+            Err(e) => {
+                eprintln!("vulkan bridge init failed: {e} — zero-copy disabled");
+            }
+        }
+        srv
+    };
+
     // Keep a clone of the render-handler inner for the main loop so we
     // can drive size updates + bridge swaps from the INPUT_RESIZE branch.
     // Inner is Clone and all its mutable state lives behind Arcs, so
@@ -743,13 +933,17 @@ fn main() -> Result<()> {
     // directory: --type=gpu-process". Point CEF at the dedicated
     // helper exe instead — its `main()` goes straight to
     // `execute_process`.
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         let exe = std::env::current_exe()?;
+        #[cfg(target_os = "windows")]
+        let helper_name = "dg-sidecar-helper.exe";
+        #[cfg(target_os = "linux")]
+        let helper_name = "dg-sidecar-helper";
         let helper = exe
             .parent()
             .ok_or_else(|| anyhow::anyhow!("sidecar exe has no parent dir"))?
-            .join("dg-sidecar-helper.exe");
+            .join(helper_name);
         let helper_str = helper
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("helper path is not valid UTF-8"))?;
@@ -796,10 +990,54 @@ fn main() -> Result<()> {
                     // must divide by this combined factor to reach DIP.
                     let device_scale =
                         render_inner_main.device_scale() * render_inner_main.render_scale();
+                    #[cfg(target_os = "linux")]
+                    if let Some(ref srv) = canvas_server {
+                        if let Some(req_uuid) = srv.take_requested_uuid() {
+                            let (w, h) = render_inner_main.window_size();
+                            let rs = render_inner_main.render_scale();
+                            let (pw, ph) = (scale_dim(w, rs), scale_dim(h, rs));
+                            eprintln!(
+                                "recreating vulkan bridge for Unity GL UUID {} ({pw}x{ph})",
+                                dg_gpu::format_uuid(&req_uuid)
+                            );
+                            match dg_gpu::VulkanBridge::create(pw, ph, Some(req_uuid)) {
+                                Ok(bridge) => match bridge.export_canvas_fd() {
+                                    Ok(fd) => {
+                                        srv.publish_canvas(bridge.descriptor(), fd);
+                                        render_inner_main.set_vulkan_bridge(bridge);
+                                        host.invalidate(cef::PaintElementType::default());
+                                    }
+                                    Err(e) => {
+                                        eprintln!("uuid switch export_canvas_fd failed: {e}");
+                                        srv.publish_error(dg_gpu::CANVAS_STATUS_ERROR, req_uuid);
+                                    }
+                                },
+                                Err(dg_gpu::VulkanBridgeError::UuidMismatch { .. }) => {
+                                    eprintln!(
+                                        "vulkan UUID mismatch for Unity GL UUID {} — \
+                                         zero-copy disabled",
+                                        dg_gpu::format_uuid(&req_uuid)
+                                    );
+                                    srv.publish_error(dg_gpu::CANVAS_STATUS_UUID_MISMATCH, req_uuid);
+                                }
+                                Err(e) => {
+                                    eprintln!("uuid switch vulkan create failed: {e}");
+                                    srv.publish_error(dg_gpu::CANVAS_STATUS_ERROR, req_uuid);
+                                }
+                            }
+                        }
+                    }
+
                     input_ring.drain(|evt| match evt.kind {
                         INPUT_RESIZE => {
                             nav = None;
-                            handle_resize(&render_inner_main, &host, evt);
+                            handle_resize(
+                                &render_inner_main,
+                                &host,
+                                evt,
+                                #[cfg(target_os = "linux")]
+                                canvas_server.as_ref(),
+                            );
                         }
                         INPUT_NAVIGATE => {
                             let n = (evt.extra as usize).min(MAX_NAV_URL_BYTES);

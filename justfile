@@ -111,6 +111,58 @@ sidecar-bundle-windows:
 
     echo "Built → $out"
 
+# Build sidecar binaries + stage Linux CEF runtime next to them so
+# dg-sidecar is self-contained (linked with -Wl,-rpath,$ORIGIN).
+# Locates cef_linux_x86_64 via CEF_PATH or cargo's build-script JSON
+# metadata (works with both default target/ and custom cargo build-dir).
+# Resulting layout: target/bundle/linux-x64/ contains dg-sidecar,
+# dg-sidecar-helper, libcef.so (stripped), and CEF resources/locales.
+sidecar-bundle-linux:
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    out="target/bundle/linux-x64"
+    rm -rf "$out"
+    mkdir -p "$out"
+
+    echo "Building dg-sidecar + dg-sidecar-helper (release)..."
+    cargo build --release --bin dg-sidecar --bin dg-sidecar-helper
+
+    cp target/release/dg-sidecar        "$out/"
+    cp target/release/dg-sidecar-helper "$out/"
+
+    cef_dir=""
+    if [ -n "${CEF_PATH:-}" ] && [ -f "$CEF_PATH/libcef.so" ]; then
+        cef_dir="$CEF_PATH"
+    else
+        cef_dir=$(cargo build --release --bin dg-sidecar --message-format=json 2>/dev/null \
+            | python3 -c "import json, sys; print(next((p[7:] for l in sys.stdin if 'cef-dll-sys' in l for m in [json.loads(l)] if m.get('reason') == 'build-script-executed' for p in m.get('linked_paths', []) if p.startswith('native=')), ''))" || true)
+    fi
+    if [ -z "$cef_dir" ] || [ ! -f "$cef_dir/libcef.so" ]; then
+        echo "error: Linux CEF distribution not found (set CEF_PATH or run cargo build --release)" >&2
+        exit 1
+    fi
+    echo "Staging CEF runtime from $cef_dir"
+
+    cp "$cef_dir"/*.so "$out/"
+    cp "$cef_dir"/*.so.* "$out/" 2>/dev/null || true
+    cp "$cef_dir"/*.pak "$out/"
+    cp "$cef_dir"/*.bin "$out/" 2>/dev/null || true
+    cp "$cef_dir"/*.dat "$out/"
+    cp "$cef_dir"/*.json "$out/" 2>/dev/null || true
+    rm -f "$out/archive.json"
+    cp -R "$cef_dir/locales" "$out/"
+
+    # CEF's Linux minimal tarball ships an unstripped 1.3 GB libcef.so
+    # with DWARF debug info. Strip the staged copy so the dist zip stays
+    # reasonable (~100 MB).
+    if command -v strip >/dev/null 2>&1; then
+        echo "Stripping debug symbols from staged libcef.so..."
+        strip --strip-unneeded "$out/libcef.so"
+    fi
+
+    echo "Built → $out"
+
 # --- C# (mod/) ---
 
 mod-build config="Release":
@@ -178,10 +230,18 @@ native-build-darwin:
 
     echo "Built: $(pwd)/$bundle"
 
-# Future: native-build-linux
+# Build Linux native plugin (Rust cdylib -> libDgHudNative.so) and stage
+# it under mod/native/linux-x64/out/. Parity with native-build-darwin/windows.
+native-build-linux:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --release -p dg-hud-plugin-linux
+    mkdir -p mod/native/linux-x64/out
+    cp target/release/libdg_hud_native_linux.so mod/native/linux-x64/out/libDgHudNative.so
+    echo "Built → mod/native/linux-x64/out/libDgHudNative.so"
 
 native-clean:
-    rm -rf mod/native/darwin-universal/out
+    rm -rf mod/native/darwin-universal/out mod/native/linux-x64/out mod/native/windows-x64/out
 
 native-test: native-build-darwin
     #!/usr/bin/env bash
@@ -364,6 +424,32 @@ dist-hud-windows-x64: native-build-windows sidecar-bundle-windows
     rm -rf "$stage"
     echo "Built → release/Dragonglass_Hud_windows_x64.zip"
 
+# Linux x64 sidecar + native plugin
+dist-hud-linux-x64: native-build-linux sidecar-bundle-linux
+    #!/usr/bin/env bash
+    set -euo pipefail
+    stage=$(mktemp -d)
+    root="$stage/GameData/Dragonglass_Hud"
+
+    # Native rendering plugin ships alongside the managed DLL in Plugins/
+    # so Mono's [DllImport("DgHudNative")] resolves libDgHudNative.so.
+    mkdir -p "$root/Plugins"
+    cp mod/native/linux-x64/out/libDgHudNative.so "$root/Plugins/"
+
+    # CEF sidecar bundle goes under PluginData/Sidecar/ so KSP's UrlDir
+    # scanner skips the entire subtree. SidecarHost.ResolveBinary expects
+    # PluginData/Sidecar/dg-sidecar on Linux.
+    mkdir -p "$root/PluginData/Sidecar"
+    cp -R target/bundle/linux-x64/. "$root/PluginData/Sidecar/"
+
+    mkdir -p release
+    out="{{justfile_directory()}}/release/Dragonglass_Hud_linux_x64.zip"
+    rm -f "$out"
+    cd "$stage"
+    zip -qr "$out" GameData/
+    rm -rf "$stage"
+    echo "Built → release/Dragonglass_Hud_linux_x64.zip"
+
 # Build all release zips
 dist: dist-telemetry dist-hud dist-hud-darwin-arm64
     #!/usr/bin/env bash
@@ -389,6 +475,7 @@ install ksp_path: dist-telemetry dist-hud
     os="$(uname -s)"
     case "$os" in
         Darwin)                   just dist-hud-darwin-arm64 ;;
+        Linux)                    just dist-hud-linux-x64 ;;
         MINGW*|MSYS*|CYGWIN*)     just dist-hud-windows-x64 ;;
         *)                        echo "error: no dist recipe for $os" >&2; exit 1 ;;
     esac
@@ -427,6 +514,7 @@ install ksp_path: dist-telemetry dist-hud
     arch="$(uname -m)"
     case "${os}_${arch}" in
         Darwin_arm64)                       zip="release/Dragonglass_Hud_darwin_arm64.zip"; use_ditto=1 ;;
+        Linux_x86_64)                       zip="release/Dragonglass_Hud_linux_x64.zip"; use_ditto=0 ;;
         MINGW*_x86_64|MSYS*_x86_64|CYGWIN*_x86_64) zip="release/Dragonglass_Hud_windows_x64.zip"; use_ditto=0 ;;
         *)             echo "error: no sidecar package for ${os}_${arch}" >&2; exit 1 ;;
     esac

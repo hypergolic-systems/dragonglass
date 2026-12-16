@@ -41,6 +41,7 @@ GPU-local, no memcpy.
 |----------|------------------------------------|-------------------------------|------------------------------------------------------|
 | macOS    | `IOSurfaceRef` (id via `.id()`)    | `IOSurfaceID` (u32, full)     | `IOSurfaceLookup` → `MTLTexture` via Metal / GL      |
 | Windows  | `HANDLE` (DXGI shared NT handle)   | low 32 bits of HANDLE         | `OpenSharedResource1` → `ID3D11Texture2D`            |
+| Linux    | DMA-BUF plane FD(s) + DRM modifier | `canvas_id` (u32) + Unix sock | `SCM_RIGHTS` Vulkan `OPAQUE_FD` → `GL_EXT_memory_object_fd` |
 
 On Windows the canvas texture is created with
 `D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX`;
@@ -48,6 +49,19 @@ the NT handle's low 32 bits are stable across the SHM round-trip
 because Windows guarantees handles are 32-bit significant (see MSDN:
 *Interprocess Communication Between 32-bit and 64-bit Applications*),
 so the upper bits are always zero.
+
+On Linux, GPU memory handles are file descriptors rather than global integer
+IDs. The sidecar imports CEF's per-frame DMA-BUF into Vulkan, runs a
+fullscreen-triangle un-premultiply + BGRA→RGBA pass into a persistent
+`VK_FORMAT_R8G8B8A8_UNORM` canvas image backed by
+`VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT` memory, and hands that canvas
+FD once per startup/resize to the plugin over a session-scoped Unix domain
+socket (`${TMPDIR:-/tmp}/dragonglass-<session>.sock`, `SCM_RIGHTS`). During
+the socket handshake, the plugin sends its 16-byte `GL_DEVICE_UUID_EXT` so
+the sidecar pins Vulkan to the exact GPU backing Unity's GLX OpenGL Core
+context. Per-frame signaling still rides `io_surface_id` (`canvas_id`) and
+`io_surface_gen` in the 4096-byte SHM header — no FDs cross the socket in
+steady state.
 
 ## Header (bytes 0–127, little-endian)
 

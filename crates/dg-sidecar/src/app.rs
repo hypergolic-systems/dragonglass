@@ -104,6 +104,11 @@ pub struct KspRenderHandlerInner {
     /// Swapped on resize. Windows counterpart of `io_surface_bridge`.
     #[cfg(target_os = "windows")]
     d3d11_bridge: Arc<Mutex<Option<dg_gpu::d3d11_bridge::D3D11Bridge>>>,
+    /// Canvas bridge that receives per-frame CEF Linux DMA-BUFs, runs an
+    /// un-premultiply pass into a persistent Vulkan RGBA8 canvas image, and
+    /// shares that image with Unity's GLX context via `OPAQUE_FD`.
+    #[cfg(target_os = "linux")]
+    vulkan_bridge: Arc<Mutex<Option<dg_gpu::VulkanBridge>>>,
 }
 
 impl KspRenderHandlerInner {
@@ -123,6 +128,8 @@ impl KspRenderHandlerInner {
             io_surface_bridge: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "windows")]
             d3d11_bridge: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "linux")]
+            vulkan_bridge: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -161,6 +168,22 @@ impl KspRenderHandlerInner {
         if let Ok(mut slot) = self.d3d11_bridge.lock() {
             *slot = Some(bridge);
         }
+    }
+
+    /// Attach (or replace) the Linux Vulkan DMA-BUF → OPAQUE_FD bridge.
+    #[cfg(target_os = "linux")]
+    pub fn set_vulkan_bridge(&self, bridge: dg_gpu::VulkanBridge) {
+        if let Ok(mut slot) = self.vulkan_bridge.lock() {
+            *slot = Some(bridge);
+        }
+    }
+
+    /// Current window dimensions in physical pixels (before `render_scale`).
+    pub fn window_size(&self) -> (u32, u32) {
+        (
+            self.width.load(Ordering::Acquire),
+            self.height.load(Ordering::Acquire),
+        )
     }
 
     /// Update the current viewport dims. The main loop calls this from
@@ -391,6 +414,89 @@ wrap_render_handler! {
                     0
                 }
             };
+
+            self.handler
+                .last_io_surface_id
+                .store(canvas_id, Ordering::Relaxed);
+            let gen = self
+                .handler
+                .io_surface_gen
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+
+            match self.handler.writer.lock() {
+                Ok(mut writer) => {
+                    writer.write_header_only(canvas_id, gen);
+                    self.handler
+                        .frame_counter
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) => eprintln!("writer mutex poisoned: {e}"),
+            }
+        }
+
+        /// Linux accelerated-paint path. CEF hands us a DMA-BUF (plane FDs,
+        /// strides, offsets, DRM format modifier) containing premultiplied
+        /// BGRA8 pixels. We import it into Vulkan, run the un-premultiply +
+        /// BGRA→RGBA pass into our persistent `OPAQUE_FD` canvas image, and
+        /// publish `(canvas_id, gen)` in the SHM header.
+        #[cfg(target_os = "linux")]
+        fn on_accelerated_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            type_: PaintElementType,
+            _dirty_rects: Option<&[Rect]>,
+            info: Option<&AcceleratedPaintInfo>,
+        ) {
+            use std::sync::atomic::Ordering;
+            let Some(info) = info else { return };
+            if type_ != PaintElementType::default() {
+                return;
+            }
+            let plane_count = (info.plane_count as usize).min(info.planes.len());
+            if plane_count == 0 {
+                return;
+            }
+            let mut planes = Vec::with_capacity(plane_count);
+            for i in 0..plane_count {
+                let p = &info.planes[i];
+                if p.fd < 0 {
+                    return;
+                }
+                planes.push(dg_gpu::DmaBufPlane {
+                    fd: p.fd,
+                    stride: p.stride,
+                    offset: p.offset,
+                });
+            }
+            let frame = dg_gpu::DmaBufFrame {
+                width: info.extra.coded_size.width.max(0) as u32,
+                height: info.extra.coded_size.height.max(0) as u32,
+                modifier: info.modifier,
+                is_bgra: *info.format.as_ref()
+                    == sys::cef_color_type_t::CEF_COLOR_TYPE_BGRA_8888,
+                planes: &planes,
+            };
+
+            let canvas_id = match self.handler.vulkan_bridge.lock() {
+                Ok(guard) => match guard.as_ref() {
+                    Some(bridge) => {
+                        if let Err(e) = bridge.blit_from_dmabuf(&frame) {
+                            eprintln!("vulkan dmabuf blit failed: {e}");
+                            return;
+                        }
+                        bridge.canvas_id()
+                    }
+                    None => 0,
+                },
+                Err(e) => {
+                    eprintln!("vulkan bridge mutex poisoned: {e}");
+                    0
+                }
+            };
+            if canvas_id == 0 {
+                return;
+            }
 
             self.handler
                 .last_io_surface_id

@@ -1,0 +1,19 @@
+[package]
+name = "dg-hud-plugin-linux"
+description = "Linux KSP native plugin: imports Vulkan OPAQUE_FD canvas into Unity OpenGL Core via GL_EXT_memory_object_fd with full punch-through support"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+# Named separately from dg-hud-plugin-win's "DgHudNative" so Cargo workspace
+# builds don't collide on output artifact names. `just native-build-linux`
+# stages this as `libDgHudNative.so` so C# `[DllImport("DgHudNative")]` resolves.
+name = "dg_hud_native_linux"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+dg-gpu = { path = "../dg-gpu" }
+ash = "0.38"
+libc.workspace = true

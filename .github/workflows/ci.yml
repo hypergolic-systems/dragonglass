@@ -46,7 +46,7 @@ jobs:
         working-directory: mod
 
   rust-shm:
-    name: Rust dg-shm (Linux)
+    name: Rust dg-shm + dg-gpu + dg-hud-plugin-linux (Linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -54,8 +54,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
-      - run: cargo check -p dg-shm
+      - run: cargo check -p dg-shm -p dg-gpu -p dg-hud-plugin-linux
       - run: cargo test -p dg-shm
+      - run: cargo test -p dg-gpu -- linux_ipc
+      - run: cargo test -p dg-hud-plugin-linux
 
   rust-macos:
     name: Rust dg-shm + dg-gpu + dg-sidecar (macOS)
@@ -211,6 +213,29 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  package-linux:
+    name: Package Linux (native plugin + sidecar)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: extractions/setup-just@v2
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Build Linux distribution zip
+        run: just dist-hud-linux-x64
+
+      - name: Upload Linux sidecar artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Dragonglass_Hud_linux_x64
+          path: release/Dragonglass_Hud_linux_x64.zip
+          if-no-files-found: error
+          retention-days: 30
+
   release-dev:
     # Per-commit prereleases on main. Each push produces a tag
     # `dev-<short-sha>` with all four zips attached, so non-devs can
@@ -220,7 +245,7 @@ jobs:
     # their tags) are deleted.
     name: Publish dev prerelease
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [package-main, package-darwin, package-windows]
+    needs: [package-main, package-darwin, package-windows, package-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write  # required by softprops/action-gh-release + gh release delete
@@ -249,6 +274,7 @@ jobs:
             dl/Dragonglass_Telemetry.zip
             dl/Dragonglass_Hud_darwin_arm64.zip
             dl/Dragonglass_Hud_windows_x64.zip
+            dl/Dragonglass_Hud_linux_x64.zip
           body: |
             Automated dev build from commit ${{ github.sha }}.
 
@@ -262,6 +288,7 @@ jobs:
             | `Dragonglass_Telemetry.zip` | **all platforms** — telemetry WebSocket server |
             | `Dragonglass_Hud_darwin_arm64.zip` | macOS (Apple Silicon) |
             | `Dragonglass_Hud_windows_x64.zip` | Windows x64 |
+            | `Dragonglass_Hud_linux_x64.zip` | Linux x64 (OpenGL Core + Vulkan/GLX zero-copy) |
 
             > ⚠️ Dev prereleases are automatically pruned to the 10 most recent.
 

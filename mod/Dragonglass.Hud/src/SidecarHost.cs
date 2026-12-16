@@ -127,6 +127,14 @@ namespace Dragonglass.Hud
         /// </summary>
         public static readonly string SessionId = System.Guid.NewGuid().ToString("N").Substring(0, 8);
 
+        static SidecarHost()
+        {
+            // Expose the session ID to in-process native plugins (on Linux,
+            // libDgHudNative.so connects to `/tmp/dragonglass-<session>.sock`
+            // to receive the sidecar's Vulkan canvas FD).
+            Environment.SetEnvironmentVariable("DRAGONGLASS_SESSION", SessionId);
+        }
+
         /// <summary>
         /// Idempotent: spawn the sidecar if we haven't already and no
         /// other process is already listening on the sidecar port.
