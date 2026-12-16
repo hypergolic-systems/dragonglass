@@ -20,7 +20,7 @@
 use std::ffi::CStr;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ash::vk;
 
@@ -88,6 +88,15 @@ pub fn format_uuid(u: &[u8; 16]) -> String {
     )
 }
 
+struct ReadbackStaging {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    ptr: *const u8,
+    size: usize,
+}
+
+unsafe impl Send for ReadbackStaging {}
+
 struct BridgeInner {
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -117,6 +126,7 @@ struct BridgeInner {
     cmd_pool: vk::CommandPool,
     cmd_buf: vk::CommandBuffer,
     fence: vk::Fence,
+    readback: Mutex<Option<ReadbackStaging>>,
 }
 
 unsafe impl Send for BridgeInner {}
@@ -126,6 +136,13 @@ impl Drop for BridgeInner {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            if let Ok(mut guard) = self.readback.lock() {
+                if let Some(rb) = guard.take() {
+                    self.device.unmap_memory(rb.memory);
+                    self.device.destroy_buffer(rb.buffer, None);
+                    self.device.free_memory(rb.memory, None);
+                }
+            }
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.cmd_pool, None);
             self.device.destroy_descriptor_pool(self.desc_pool, None);
@@ -581,6 +598,7 @@ impl VulkanBridge {
             cmd_pool,
             cmd_buf,
             fence,
+            readback: Mutex::new(None),
         })
     }
 
@@ -693,6 +711,135 @@ impl VulkanBridge {
             dev.destroy_image(src_image, None);
         }
         result
+    }
+
+    /// Copy the current straight-alpha RGBA8 canvas image into a CPU slice
+    /// (`width * height * 4` bytes). Used when the plugin requested CPU SHM
+    /// fallback (e.g. legacy Nouveau GLX UUID mismatch or missing
+    /// `GL_EXT_memory_object_fd`) while CEF is still delivering DMA-BUFs.
+    pub fn readback_canvas_into(&self, dst_rgba: &mut [u8]) -> Result<(), String> {
+        let byte_len = (self.inner.width as usize) * (self.inner.height as usize) * 4;
+        if dst_rgba.len() < byte_len {
+            return Err(format!(
+                "readback slice too small: {} < {byte_len}",
+                dst_rgba.len()
+            ));
+        }
+
+        let dev = &self.inner.device;
+        let mut rb_guard = self
+            .inner
+            .readback
+            .lock()
+            .map_err(|_| "readback mutex poisoned".to_string())?;
+
+        if rb_guard.is_none() {
+            let buffer = unsafe {
+                dev.create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(byte_len as u64)
+                        .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )
+            }
+            .map_err(|e| format!("readback create_buffer: {e:?}"))?;
+            let reqs = unsafe { dev.get_buffer_memory_requirements(buffer) };
+            let mem_type = find_memory_type(
+                &self.inner.mem_props,
+                reqs.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .ok_or_else(|| {
+                unsafe { dev.destroy_buffer(buffer, None) };
+                "readback: no host-visible memory type".to_string()
+            })?;
+            let memory = unsafe {
+                dev.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(reqs.size)
+                        .memory_type_index(mem_type),
+                    None,
+                )
+            }
+            .map_err(|e| {
+                unsafe { dev.destroy_buffer(buffer, None) };
+                format!("readback allocate_memory: {e:?}")
+            })?;
+            unsafe { dev.bind_buffer_memory(buffer, memory, 0) }.map_err(|e| {
+                unsafe {
+                    dev.destroy_buffer(buffer, None);
+                    dev.free_memory(memory, None);
+                }
+                format!("readback bind_buffer_memory: {e:?}")
+            })?;
+            let ptr = unsafe {
+                dev.map_memory(memory, 0, byte_len as u64, vk::MemoryMapFlags::empty())
+            }
+            .map_err(|e| {
+                unsafe {
+                    dev.destroy_buffer(buffer, None);
+                    dev.free_memory(memory, None);
+                }
+                format!("readback map_memory: {e:?}")
+            })? as *const u8;
+
+            *rb_guard = Some(ReadbackStaging {
+                buffer,
+                memory,
+                ptr,
+                size: byte_len,
+            });
+        }
+
+        let rb = rb_guard.as_ref().unwrap();
+        let cb = self.inner.cmd_buf;
+        unsafe {
+            dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| format!("readback reset cmd buf: {e:?}"))?;
+            dev.begin_command_buffer(
+                cb,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(|e| format!("readback begin cmd buf: {e:?}"))?;
+            let region = vk::BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                image_extent: vk::Extent3D {
+                    width: self.inner.width,
+                    height: self.inner.height,
+                    depth: 1,
+                },
+            };
+            dev.cmd_copy_image_to_buffer(
+                cb,
+                self.inner.canvas_image,
+                vk::ImageLayout::GENERAL,
+                rb.buffer,
+                &[region],
+            );
+            dev.end_command_buffer(cb)
+                .map_err(|e| format!("readback end cmd buf: {e:?}"))?;
+            dev.reset_fences(&[self.inner.fence])
+                .map_err(|e| format!("readback reset fence: {e:?}"))?;
+            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cb));
+            dev.queue_submit(self.inner.queue, &[submit], self.inner.fence)
+                .map_err(|e| format!("readback submit: {e:?}"))?;
+            dev.wait_for_fences(&[self.inner.fence], true, 5_000_000_000)
+                .map_err(|e| format!("readback wait fence: {e:?}"))?;
+
+            std::ptr::copy_nonoverlapping(rb.ptr, dst_rgba.as_mut_ptr(), rb.size);
+        }
+        Ok(())
     }
 
     fn import_and_draw_dmabuf(

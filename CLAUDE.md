@@ -16,9 +16,9 @@ Three languages, three build systems, one monorepo:
 
 - `dg-sidecar` — CEF host binary. Runs the browser, reads input events from SHM, publishes shared-texture handles.
 - `dg-shm` — Shared-memory signaling (4096-byte file: seqlock header + input ring buffer). Carries the canvas handle (sidecar→plugin) and input events (plugin→sidecar). Must stay in lockstep with `mod/Dragonglass.Hud/src/Layout.cs`.
-- `dg-gpu` — Cross-platform GPU texture sharing: `iosurface_bridge` (macOS, IOSurface/Metal), `d3d11_bridge` (Windows, D3D11 keyed-mutex shared NT handle), and `vulkan_bridge` + `linux_ipc` (Linux, DMA-BUF → Vulkan un-premul → `OPAQUE_FD` over Unix socket).
+- `dg-gpu` — Cross-platform GPU texture sharing: `iosurface_bridge` (macOS, IOSurface/Metal), `d3d11_bridge` (Windows, D3D11 keyed-mutex shared NT handle), and `vulkan_bridge` + `shm_canvas` + `linux_ipc` (Linux, DMA-BUF → Vulkan un-premul → `OPAQUE_FD` over Unix socket, with automatic double-buffered `memfd` CPU fallback for Xvfb/VNC/UUID-mismatch or `DRAGONGLASS_FORCE_CPU=1`).
 - `dg-hud-plugin-win` — Rust cdylib producing `DgHudNative.dll` for Windows (the C# `[DllImport("DgHudNative")]` target). Receives the DXGI handle and blits via D3D11.
-- `dg-hud-plugin-linux` — Rust cdylib producing `libDgHudNative.so` for Linux (`[DllImport("DgHudNative")]`). Imports the Vulkan `OPAQUE_FD` canvas into Unity's GLX OpenGL Core context via `GL_EXT_memory_object_fd`, with full punch-through stream compositing and Vulkan 1×1 pixel sampling.
+- `dg-hud-plugin-linux` — Rust cdylib producing `libDgHudNative.so` for Linux (`[DllImport("DgHudNative")]`). Imports the Vulkan `OPAQUE_FD` canvas into Unity's GLX OpenGL Core context via `GL_EXT_memory_object_fd` (or uploads from the `memfd` `ShmCanvas` on CPU fallback), with full punch-through stream compositing and pixel sampling.
 
 ### Mod
 

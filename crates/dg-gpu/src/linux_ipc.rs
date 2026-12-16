@@ -36,14 +36,24 @@ pub const CANVAS_STATUS_ERROR: u32 = 2;
 pub const CANVAS_TILING_OPTIMAL: u32 = 0;
 pub const CANVAS_TILING_LINEAR: u32 = 1;
 
-/// Fixed-size wire message describing a shared Vulkan canvas allocation.
-/// When `status == CANVAS_STATUS_OK`, accompanied by 1 FD in `SCM_RIGHTS`
-/// (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT`).
+pub const CANVAS_TRANSPORT_GPU_OPAQUE_FD: u32 = 0;
+pub const CANVAS_TRANSPORT_CPU_SHM_FD: u32 = 1;
+
+/// Sentinel handshake UUID sent by the plugin when it explicitly wants the CPU
+/// SHM fallback (e.g. driver lacks `GL_EXT_memory_object_fd`, GL UUID
+/// unavailable, or `DRAGONGLASS_FORCE_CPU=1`).
+pub const CPU_FALLBACK_UUID: [u8; 16] = [0xFF; 16];
+
+/// Fixed-size wire message describing a shared canvas allocation.
+/// When `status == CANVAS_STATUS_OK`, accompanied by 1 FD in `SCM_RIGHTS`:
+///   - `CANVAS_TRANSPORT_GPU_OPAQUE_FD`: Vulkan `OPAQUE_FD` memory handle.
+///   - `CANVAS_TRANSPORT_CPU_SHM_FD`: anonymous double-buffered RGBA8 `memfd`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CanvasDescriptor {
     pub magic: u32,
     pub status: u32,
+    pub transport: u32,
     pub canvas_id: u32,
     pub width: u32,
     pub height: u32,
@@ -66,6 +76,7 @@ impl CanvasDescriptor {
         Self {
             magic: CANVAS_MSG_MAGIC,
             status: CANVAS_STATUS_OK,
+            transport: CANVAS_TRANSPORT_GPU_OPAQUE_FD,
             canvas_id,
             width,
             height,
@@ -76,10 +87,26 @@ impl CanvasDescriptor {
         }
     }
 
+    pub fn cpu_shm(canvas_id: u32, width: u32, height: u32, total_bytes: u64) -> Self {
+        Self {
+            magic: CANVAS_MSG_MAGIC,
+            status: CANVAS_STATUS_OK,
+            transport: CANVAS_TRANSPORT_CPU_SHM_FD,
+            canvas_id,
+            width,
+            height,
+            alloc_size: total_bytes,
+            tiling: 0,
+            dedicated: 0,
+            device_uuid: CPU_FALLBACK_UUID,
+        }
+    }
+
     pub fn error(status: u32, device_uuid: [u8; 16]) -> Self {
         Self {
             magic: CANVAS_MSG_MAGIC,
             status,
+            transport: CANVAS_TRANSPORT_GPU_OPAQUE_FD,
             canvas_id: 0,
             width: 0,
             height: 0,
@@ -341,10 +368,20 @@ fn accept_loop(listener: UnixListener, inner: Arc<Mutex<ServerInner>>, stop: Arc
                     continue;
                 }
                 let has_uuid = uuid.iter().any(|&b| b != 0);
+                let wants_cpu = uuid == CPU_FALLBACK_UUID;
 
                 if let Ok(mut guard) = inner.lock() {
                     let current_matches = match guard.current.as_ref() {
-                        Some((desc, _)) => !has_uuid || desc.device_uuid == uuid,
+                        Some((desc, _)) => {
+                            if desc.transport == CANVAS_TRANSPORT_CPU_SHM_FD {
+                                // CPU SHM canvas works for every GL client regardless of GPU UUID.
+                                true
+                            } else if wants_cpu {
+                                false
+                            } else {
+                                !has_uuid || desc.device_uuid == uuid
+                            }
+                        }
                         None => false,
                     };
 

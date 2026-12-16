@@ -18,7 +18,7 @@
 //! * `KspDisplayHandler` — forwards JS `console.*` output to stdout
 //!   so the C# `SidecarHost` can route it to `UDebug.Log`.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cef::*;
@@ -109,6 +109,20 @@ pub struct KspRenderHandlerInner {
     /// shares that image with Unity's GLX context via `OPAQUE_FD`.
     #[cfg(target_os = "linux")]
     vulkan_bridge: Arc<Mutex<Option<dg_gpu::VulkanBridge>>>,
+    /// CPU fallback canvas (double-buffered anonymous `memfd`, straight RGBA8).
+    /// Activated automatically if CEF falls back to `on_paint` (Xvfb/VNC),
+    /// Vulkan is unavailable, or the plugin's GLX context cannot import the
+    /// Vulkan `OPAQUE_FD` (missing extension or GPU UUID mismatch).
+    #[cfg(target_os = "linux")]
+    shm_canvas: Arc<Mutex<Option<dg_gpu::ShmCanvasWriter>>>,
+    /// Shared handle to the Unix socket canvas server so `on_paint` or CPU
+    /// fallback transitions can publish fresh `memfd` FDs lazily.
+    #[cfg(target_os = "linux")]
+    canvas_server: Arc<Mutex<Option<Arc<dg_gpu::CanvasServer>>>>,
+    /// True once CPU SHM fallback is engaged (either from `on_paint` or
+    /// plugin handshake / UUID mismatch).
+    #[cfg(target_os = "linux")]
+    cpu_fallback_active: Arc<AtomicBool>,
 }
 
 impl KspRenderHandlerInner {
@@ -130,6 +144,12 @@ impl KspRenderHandlerInner {
             d3d11_bridge: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "linux")]
             vulkan_bridge: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "linux")]
+            shm_canvas: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "linux")]
+            canvas_server: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "linux")]
+            cpu_fallback_active: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -175,6 +195,67 @@ impl KspRenderHandlerInner {
     pub fn set_vulkan_bridge(&self, bridge: dg_gpu::VulkanBridge) {
         if let Ok(mut slot) = self.vulkan_bridge.lock() {
             *slot = Some(bridge);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn clear_vulkan_bridge(&self) {
+        if let Ok(mut slot) = self.vulkan_bridge.lock() {
+            *slot = None;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn has_vulkan_bridge(&self) -> bool {
+        self.vulkan_bridge
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_canvas_server(&self, server: Arc<dg_gpu::CanvasServer>) {
+        if let Ok(mut slot) = self.canvas_server.lock() {
+            *slot = Some(server);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_cpu_fallback_active(&self, active: bool) {
+        self.cpu_fallback_active.store(active, Ordering::Release);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn is_cpu_fallback_active(&self) -> bool {
+        self.cpu_fallback_active.load(Ordering::Acquire)
+    }
+
+    /// Ensure a `ShmCanvasWriter` exists at `(w, h)` and has been published
+    /// over `canvas_server`. Replaces and re-publishes on dimension change.
+    #[cfg(target_os = "linux")]
+    pub fn ensure_shm_canvas(&self, w: u32, h: u32) -> Result<u32, String> {
+        let mut guard = self
+            .shm_canvas
+            .lock()
+            .map_err(|_| "shm_canvas mutex poisoned".to_string())?;
+        let need_new = match guard.as_ref() {
+            Some(c) => c.width() != w || c.height() != h,
+            None => true,
+        };
+        if need_new {
+            let writer = dg_gpu::ShmCanvasWriter::create(w, h)?;
+            let fd = writer.export_fd()?;
+            let desc = writer.descriptor();
+            let id = writer.canvas_id();
+            if let Ok(srv_guard) = self.canvas_server.lock() {
+                if let Some(ref srv) = *srv_guard {
+                    srv.publish_canvas(desc, fd);
+                }
+            }
+            *guard = Some(writer);
+            Ok(id)
+        } else {
+            Ok(guard.as_ref().unwrap().canvas_id())
         }
     }
 
@@ -435,11 +516,81 @@ wrap_render_handler! {
             }
         }
 
+        /// Linux CPU-paint fallback path. Invoked automatically by CEF when
+        /// DRI3/GBM is unavailable (e.g. Xvfb, TrueVNC) or when the browser
+        /// was created with `shared_texture_enabled = 0`. Converts CEF's
+        /// premultiplied BGRA8 buffer into straight RGBA8 in our double-buffered
+        /// `memfd` canvas and publishes `(canvas_id, gen)` in SHM.
+        #[cfg(target_os = "linux")]
+        #[allow(clippy::not_unsafe_ptr_arg_deref)]
+        fn on_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            type_: PaintElementType,
+            _dirty_rects: Option<&[Rect]>,
+            buffer: *const u8,
+            width: ::std::os::raw::c_int,
+            height: ::std::os::raw::c_int,
+        ) {
+            if type_ != PaintElementType::default() || buffer.is_null() || width <= 0 || height <= 0
+            {
+                return;
+            }
+            let (w, h) = (width as u32, height as u32);
+            if !self.handler.is_cpu_fallback_active() {
+                eprintln!("CEF fell back to CPU on_paint ({w}x{h}) — switching to CPU SHM canvas");
+                self.handler.set_cpu_fallback_active(true);
+                self.handler.clear_vulkan_bridge();
+            }
+            let canvas_id = match self.handler.ensure_shm_canvas(w, h) {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!("on_paint: ensure_shm_canvas({w}x{h}) failed: {e}");
+                    return;
+                }
+            };
+
+            let byte_len = (w as usize) * (h as usize) * 4;
+            let src = unsafe { std::slice::from_raw_parts(buffer, byte_len) };
+            match self.handler.shm_canvas.lock() {
+                Ok(guard) => {
+                    if let Some(ref shm) = *guard {
+                        shm.write_from_premul_bgra(src);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("shm_canvas mutex poisoned: {e}");
+                    return;
+                }
+            }
+
+            self.handler
+                .last_io_surface_id
+                .store(canvas_id, Ordering::Relaxed);
+            let gen = self
+                .handler
+                .io_surface_gen
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+
+            match self.handler.writer.lock() {
+                Ok(mut writer) => {
+                    writer.write_header_only(canvas_id, gen);
+                    self.handler
+                        .frame_counter
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) => eprintln!("writer mutex poisoned: {e}"),
+            }
+        }
+
         /// Linux accelerated-paint path. CEF hands us a DMA-BUF (plane FDs,
         /// strides, offsets, DRM format modifier) containing premultiplied
         /// BGRA8 pixels. We import it into Vulkan, run the un-premultiply +
         /// BGRA→RGBA pass into our persistent `OPAQUE_FD` canvas image, and
-        /// publish `(canvas_id, gen)` in the SHM header.
+        /// publish `(canvas_id, gen)` in the SHM header. If CPU fallback is
+        /// active (e.g. plugin GLX UUID mismatch), we read back the straight
+        /// RGBA8 canvas into our double-buffered `memfd` instead.
         #[cfg(target_os = "linux")]
         fn on_accelerated_paint(
             &self,
@@ -478,6 +629,7 @@ wrap_render_handler! {
                 planes: &planes,
             };
 
+            let cpu_fallback = self.handler.is_cpu_fallback_active();
             let canvas_id = match self.handler.vulkan_bridge.lock() {
                 Ok(guard) => match guard.as_ref() {
                     Some(bridge) => {
@@ -485,7 +637,33 @@ wrap_render_handler! {
                             eprintln!("vulkan dmabuf blit failed: {e}");
                             return;
                         }
-                        bridge.canvas_id()
+                        if cpu_fallback {
+                            let (bw, bh) = (bridge.width(), bridge.height());
+                            let shm_id = match self.handler.ensure_shm_canvas(bw, bh) {
+                                Ok(id) => id,
+                                Err(e) => {
+                                    eprintln!("cpu fallback ensure_shm_canvas failed: {e}");
+                                    return;
+                                }
+                            };
+                            let mut rb_err = None;
+                            if let Ok(shm_guard) = self.handler.shm_canvas.lock() {
+                                if let Some(ref shm) = *shm_guard {
+                                    shm.write_rgba_frame(|dst| {
+                                        if let Err(e) = bridge.readback_canvas_into(dst) {
+                                            rb_err = Some(e);
+                                        }
+                                    });
+                                }
+                            }
+                            if let Some(e) = rb_err {
+                                eprintln!("vulkan cpu readback failed: {e}");
+                                return;
+                            }
+                            shm_id
+                        } else {
+                            bridge.canvas_id()
+                        }
                     }
                     None => 0,
                 },
@@ -601,14 +779,21 @@ pub struct KspBrowserProcessHandlerInner {
     client: Client,
     url: String,
     browser_slot: BrowserSlot,
+    shared_texture_enabled: bool,
 }
 
 impl KspBrowserProcessHandlerInner {
-    pub fn new(client: Client, url: impl Into<String>, browser_slot: BrowserSlot) -> Self {
+    pub fn new(
+        client: Client,
+        url: impl Into<String>,
+        browser_slot: BrowserSlot,
+        shared_texture_enabled: bool,
+    ) -> Self {
         Self {
             client,
             url: url.into(),
             browser_slot,
+            shared_texture_enabled,
         }
     }
 }
@@ -633,19 +818,17 @@ wrap_browser_process_handler! {
 
             let window_info = WindowInfo {
                 windowless_rendering_enabled: 1,
-                // macOS uses the accelerated-paint IOSurface handoff
-                // (zero-copy); Windows uses the CPU-side on_paint
-                // callback because CEF 146's accelerated-paint shared
-                // textures read as empty from the host process
-                // regardless of compositor/adapter flags.
-                //
-                // Deliberately not setting `external_begin_frame_enabled`
-                // — the cef-rs OSR example flips both together, but
-                // when that flag is set CEF stops rendering until
-                // something drives `send_external_begin_frame`. With
-                // it off CEF free-runs at `windowless_frame_rate`
-                // (60 Hz), which is what we want on both platforms.
-                shared_texture_enabled: 1,
+                // Zero-copy accelerated paint by default on all platforms; on
+                // Linux, disabled when Vulkan is unavailable or
+                // DRAGONGLASS_FORCE_CPU=1 is set so CEF drives `on_paint`
+                // directly without probing GBM/DMA-BUF. Even when enabled on
+                // Linux, CEF automatically falls back to `on_paint` if DRI3 is
+                // absent (e.g. Xvfb / TrueVNC).
+                shared_texture_enabled: if self.handler.shared_texture_enabled {
+                    1
+                } else {
+                    0
+                },
                 ..Default::default()
             };
 

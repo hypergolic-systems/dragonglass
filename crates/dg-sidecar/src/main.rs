@@ -658,23 +658,45 @@ fn handle_resize(
 
     #[cfg(target_os = "linux")]
     {
-        let pinned_uuid = canvas_server.and_then(|s| s.pinned_uuid());
-        match dg_gpu::VulkanBridge::create(paint_w, paint_h, pinned_uuid) {
-            Ok(bridge) => match bridge.export_canvas_fd() {
-                Ok(fd) => {
-                    if let Some(srv) = canvas_server {
-                        srv.publish_canvas(bridge.descriptor(), fd);
-                    }
-                    handler.set_vulkan_bridge(bridge);
-                }
-                Err(e) => {
-                    eprintln!("resize: export_canvas_fd failed: {e} — keeping old bridge");
-                    return;
-                }
-            },
-            Err(e) => {
-                eprintln!("resize: vulkan bridge recreate failed: {e} — keeping old bridge");
+        if handler.is_cpu_fallback_active() {
+            if let Err(e) = handler.ensure_shm_canvas(paint_w, paint_h) {
+                eprintln!("resize: cpu shm canvas recreate failed: {e} — keeping old canvas");
                 return;
+            }
+            // If CEF is still delivering DMA-BUFs (e.g. Nouveau GLX UUID mismatch
+            // where Vulkan handles the DMA-BUF un-premul before CPU readback),
+            // keep the Vulkan bridge size-matched too without publishing its GPU FD.
+            if handler.has_vulkan_bridge() {
+                match dg_gpu::VulkanBridge::create(paint_w, paint_h, None) {
+                    Ok(bridge) => handler.set_vulkan_bridge(bridge),
+                    Err(e) => eprintln!("resize: vulkan readback bridge recreate failed: {e}"),
+                }
+            }
+        } else {
+            let pinned_uuid = canvas_server
+                .and_then(|s| s.pinned_uuid())
+                .filter(|u| *u != dg_gpu::CPU_FALLBACK_UUID);
+            match dg_gpu::VulkanBridge::create(paint_w, paint_h, pinned_uuid) {
+                Ok(bridge) => match bridge.export_canvas_fd() {
+                    Ok(fd) => {
+                        if let Some(srv) = canvas_server {
+                            srv.publish_canvas(bridge.descriptor(), fd);
+                        }
+                        handler.set_vulkan_bridge(bridge);
+                    }
+                    Err(e) => {
+                        eprintln!("resize: export_canvas_fd failed: {e} — keeping old bridge");
+                        return;
+                    }
+                },
+                Err(e) => {
+                    eprintln!("resize: vulkan bridge recreate failed: {e} — falling back to CPU SHM");
+                    handler.set_cpu_fallback_active(true);
+                    if let Err(se) = handler.ensure_shm_canvas(paint_w, paint_h) {
+                        eprintln!("resize: cpu shm fallback failed: {se}");
+                        return;
+                    }
+                }
             }
         }
     }
@@ -866,12 +888,20 @@ fn main() -> Result<()> {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
+    let shared_texture_enabled = true;
+
     #[cfg(target_os = "linux")]
-    let canvas_server = {
+    let (canvas_server, shared_texture_enabled) = {
+        let force_cpu = std::env::var("DRAGONGLASS_FORCE_CPU")
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0");
         let sock_path = dg_gpu::canvas_socket_path(session_id);
         let srv = match dg_gpu::CanvasServer::bind(&sock_path) {
             Ok(s) => {
+                let s = Arc::new(s);
                 eprintln!("canvas IPC server listening → {}", sock_path.display());
+                render_inner.set_canvas_server(Arc::clone(&s));
                 Some(s)
             }
             Err(e) => {
@@ -879,21 +909,40 @@ fn main() -> Result<()> {
                 None
             }
         };
-        match dg_gpu::VulkanBridge::create(initial_paint_w, initial_paint_h, None) {
-            Ok(bridge) => match bridge.export_canvas_fd() {
-                Ok(fd) => {
-                    if let Some(ref s) = srv {
-                        s.publish_canvas(bridge.descriptor(), fd);
-                    }
-                    render_inner.set_vulkan_bridge(bridge);
-                }
-                Err(e) => eprintln!("vulkan export_canvas_fd failed: {e}"),
-            },
-            Err(e) => {
-                eprintln!("vulkan bridge init failed: {e} — zero-copy disabled");
+
+        let use_shared_tex = if force_cpu {
+            eprintln!("DRAGONGLASS_FORCE_CPU is set — starting in CPU SHM mode");
+            render_inner.set_cpu_fallback_active(true);
+            if let Err(e) = render_inner.ensure_shm_canvas(initial_paint_w, initial_paint_h) {
+                eprintln!("initial cpu shm canvas failed: {e}");
             }
-        }
-        srv
+            false
+        } else {
+            match dg_gpu::VulkanBridge::create(initial_paint_w, initial_paint_h, None) {
+                Ok(bridge) => match bridge.export_canvas_fd() {
+                    Ok(fd) => {
+                        if let Some(ref s) = srv {
+                            s.publish_canvas(bridge.descriptor(), fd);
+                        }
+                        render_inner.set_vulkan_bridge(bridge);
+                        true
+                    }
+                    Err(e) => {
+                        eprintln!("vulkan export_canvas_fd failed: {e} — falling back to CPU SHM");
+                        render_inner.set_cpu_fallback_active(true);
+                        let _ = render_inner.ensure_shm_canvas(initial_paint_w, initial_paint_h);
+                        false
+                    }
+                },
+                Err(e) => {
+                    eprintln!("vulkan bridge init failed: {e} — falling back to CPU SHM");
+                    render_inner.set_cpu_fallback_active(true);
+                    let _ = render_inner.ensure_shm_canvas(initial_paint_w, initial_paint_h);
+                    false
+                }
+            }
+        };
+        (srv, use_shared_tex)
     };
 
     // Keep a clone of the render-handler inner for the main loop so we
@@ -904,8 +953,12 @@ fn main() -> Result<()> {
 
     let render_handler = KspRenderHandlerBuilder::build(render_inner);
     let client = KspClientBuilder::build(render_handler);
-    let process_inner =
-        KspBrowserProcessHandlerInner::new(client, boot_url, browser_slot.clone());
+    let process_inner = KspBrowserProcessHandlerInner::new(
+        client,
+        boot_url,
+        browser_slot.clone(),
+        shared_texture_enabled,
+    );
     let process_handler = KspBrowserProcessHandlerBuilder::build(process_inner);
     let app_inner = KspAppInner::new(process_handler);
     let mut app = KspAppBuilder::build(app_inner);
@@ -996,33 +1049,59 @@ fn main() -> Result<()> {
                             let (w, h) = render_inner_main.window_size();
                             let rs = render_inner_main.render_scale();
                             let (pw, ph) = (scale_dim(w, rs), scale_dim(h, rs));
-                            eprintln!(
-                                "recreating vulkan bridge for Unity GL UUID {} ({pw}x{ph})",
-                                dg_gpu::format_uuid(&req_uuid)
-                            );
-                            match dg_gpu::VulkanBridge::create(pw, ph, Some(req_uuid)) {
-                                Ok(bridge) => match bridge.export_canvas_fd() {
-                                    Ok(fd) => {
-                                        srv.publish_canvas(bridge.descriptor(), fd);
-                                        render_inner_main.set_vulkan_bridge(bridge);
-                                        host.invalidate(cef::PaintElementType::default());
-                                    }
+                            if req_uuid == dg_gpu::CPU_FALLBACK_UUID {
+                                eprintln!(
+                                    "plugin requested CPU SHM fallback ({pw}x{ph}) — enabling CPU copy path"
+                                );
+                                render_inner_main.set_cpu_fallback_active(true);
+                                match render_inner_main.ensure_shm_canvas(pw, ph) {
+                                    Ok(_) => host.invalidate(cef::PaintElementType::default()),
                                     Err(e) => {
-                                        eprintln!("uuid switch export_canvas_fd failed: {e}");
+                                        eprintln!("cpu shm fallback init failed: {e}");
                                         srv.publish_error(dg_gpu::CANVAS_STATUS_ERROR, req_uuid);
                                     }
-                                },
-                                Err(dg_gpu::VulkanBridgeError::UuidMismatch { .. }) => {
-                                    eprintln!(
-                                        "vulkan UUID mismatch for Unity GL UUID {} — \
-                                         zero-copy disabled",
-                                        dg_gpu::format_uuid(&req_uuid)
-                                    );
-                                    srv.publish_error(dg_gpu::CANVAS_STATUS_UUID_MISMATCH, req_uuid);
                                 }
-                                Err(e) => {
-                                    eprintln!("uuid switch vulkan create failed: {e}");
-                                    srv.publish_error(dg_gpu::CANVAS_STATUS_ERROR, req_uuid);
+                            } else {
+                                eprintln!(
+                                    "recreating vulkan bridge for Unity GL UUID {} ({pw}x{ph})",
+                                    dg_gpu::format_uuid(&req_uuid)
+                                );
+                                match dg_gpu::VulkanBridge::create(pw, ph, Some(req_uuid)) {
+                                    Ok(bridge) => match bridge.export_canvas_fd() {
+                                        Ok(fd) => {
+                                            render_inner_main.set_cpu_fallback_active(false);
+                                            srv.publish_canvas(bridge.descriptor(), fd);
+                                            render_inner_main.set_vulkan_bridge(bridge);
+                                            host.invalidate(cef::PaintElementType::default());
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "uuid switch export_canvas_fd failed: {e} — falling back to CPU SHM"
+                                            );
+                                            render_inner_main.set_cpu_fallback_active(true);
+                                            if render_inner_main.ensure_shm_canvas(pw, ph).is_ok() {
+                                                host.invalidate(cef::PaintElementType::default());
+                                            }
+                                        }
+                                    },
+                                    Err(e) => {
+                                        eprintln!(
+                                            "{e} — falling back to CPU SHM copy path"
+                                        );
+                                        render_inner_main.set_cpu_fallback_active(true);
+                                        match render_inner_main.ensure_shm_canvas(pw, ph) {
+                                            Ok(_) => {
+                                                host.invalidate(cef::PaintElementType::default());
+                                            }
+                                            Err(se) => {
+                                                eprintln!("cpu shm fallback init failed: {se}");
+                                                srv.publish_error(
+                                                    dg_gpu::CANVAS_STATUS_UUID_MISMATCH,
+                                                    req_uuid,
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1036,7 +1115,7 @@ fn main() -> Result<()> {
                                 &host,
                                 evt,
                                 #[cfg(target_os = "linux")]
-                                canvas_server.as_ref(),
+                                canvas_server.as_deref(),
                             );
                         }
                         INPUT_NAVIGATE => {

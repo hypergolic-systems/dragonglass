@@ -63,6 +63,21 @@ context. Per-frame signaling still rides `io_surface_id` (`canvas_id`) and
 `io_surface_gen` in the 4096-byte SHM header — no FDs cross the socket in
 steady state.
 
+**Linux CPU shared-memory fallback:** When zero-copy GPU sharing is
+unavailable — for example under `Xvfb`, `TrueVNC`/`TigerVNC` (no DRI3/GBM,
+so CEF falls back to `on_paint`), when Unity's GLX context lacks
+`GL_EXT_memory_object_fd` / `GL_DEVICE_UUID_EXT`, when no Vulkan device
+matches Unity's `GL_DEVICE_UUID_EXT` (e.g. legacy Nouveau GLX alongside NVK
+Vulkan, where the sidecar reads back the Vulkan canvas into shared memory),
+when Vulkan is unavailable, or when `DRAGONGLASS_FORCE_CPU=1` is set — the
+sidecar allocates a double-buffered anonymous `memfd` (`ShmCanvas`) holding
+straight-alpha RGBA8 pixels and sends its FD over the same Unix socket with
+`transport = CANVAS_TRANSPORT_CPU_SHM_FD` (`1`). The plugin maps the `memfd`,
+uploads pixels into Unity's texture via `glTexSubImage2D`, decodes row-0
+punch-through rects directly from the mapped memory, and serves
+`DgHudNative_SamplePixel` directly from the `mmap`. The 4096-byte SHM
+protocol and C# managed code are completely unchanged.
+
 ## Header (bytes 0–127, little-endian)
 
 All offsets are in bytes from the start of the mapped region. Fields

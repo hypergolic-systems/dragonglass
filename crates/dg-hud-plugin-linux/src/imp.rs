@@ -17,11 +17,12 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::os::fd::{IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use dg_gpu::{
     canvas_socket_path, dup_fd, format_uuid, CanvasClient, CanvasDescriptor, ReceivedCanvas,
-    CANVAS_STATUS_UUID_MISMATCH, CANVAS_TILING_LINEAR,
+    ShmCanvasReader, CANVAS_STATUS_UUID_MISMATCH, CANVAS_TILING_LINEAR,
+    CANVAS_TRANSPORT_CPU_SHM_FD, CPU_FALLBACK_UUID,
 };
 
 use crate::gl::*;
@@ -71,6 +72,20 @@ struct GlCanvas {
     tex: GLuint,
 }
 
+enum ActiveCanvas {
+    Gpu(GlCanvas),
+    Cpu(Arc<ShmCanvasReader>),
+}
+
+impl ActiveCanvas {
+    fn canvas_id(&self) -> u32 {
+        match self {
+            Self::Gpu(c) => c.canvas_id,
+            Self::Cpu(r) => r.canvas_id(),
+        }
+    }
+}
+
 struct ChromaProgram {
     program: GLuint,
     loc_portrait: GLint,
@@ -84,7 +99,7 @@ struct RenderState {
     gl: GlFns,
     gl_uuid: Option<[u8; 16]>,
     client: Option<CanvasClient>,
-    canvas: Option<GlCanvas>,
+    canvas: Option<ActiveCanvas>,
     src_fbo: GLuint,
     dst_fbo: GLuint,
     last_dst_tex: GLuint,
@@ -101,9 +116,11 @@ unsafe impl Send for RenderState {}
 
 static RENDER_STATE: Mutex<Option<RenderState>> = Mutex::new(None);
 
-// Main-thread Vulkan sampler state + handoff slot from render thread.
+// Main-thread sampler state: GPU path uses a lightweight Vulkan 1×1 staging
+// copy; CPU fallback path shares the double-buffered memfd `ShmCanvasReader`.
 static PENDING_SAMPLER: Mutex<Option<ReceivedCanvas>> = Mutex::new(None);
 static SAMPLER: Mutex<Option<SamplerGpu>> = Mutex::new(None);
+static CPU_SAMPLER: Mutex<Option<Arc<ShmCanvasReader>>> = Mutex::new(None);
 
 // Punch-through stream texture registry (C# main thread -> render thread).
 struct StreamTexEntry {
@@ -192,6 +209,10 @@ unsafe fn ensure_render_state(
             }
         };
 
+        let force_cpu = std::env::var("DRAGONGLASS_FORCE_CPU")
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0");
+
         let renderer = gl.renderer_string();
         let gl_uuid = gl.device_uuid();
         let uuid_str = gl_uuid
@@ -199,22 +220,28 @@ unsafe fn ensure_render_state(
             .map(format_uuid)
             .unwrap_or_else(|| "<unavailable>".into());
         log(&format!(
-            "GL init: renderer={renderer:?} mem_obj_fd={} uuid={uuid_str}",
+            "GL init: renderer={renderer:?} mem_obj_fd={} uuid={uuid_str} force_cpu={force_cpu}",
             gl.has_memory_object_fd
         ));
 
-        if !gl.has_memory_object_fd {
-            set_last_error(format!(
-                "GL driver ({renderer}) does not support GL_EXT_memory_object_fd"
+        let handshake_uuid = if force_cpu {
+            log("DRAGONGLASS_FORCE_CPU is set — requesting CPU SHM fallback");
+            CPU_FALLBACK_UUID
+        } else if !gl.has_memory_object_fd {
+            log(&format!(
+                "GL driver ({renderer}) lacks GL_EXT_memory_object_fd — requesting CPU SHM fallback"
             ));
-            ERR_IMPORT.fetch_add(1, Ordering::Relaxed);
-            STAT_ERRORS.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
+            CPU_FALLBACK_UUID
+        } else if let Some(uuid) = gl_uuid {
+            uuid
+        } else {
+            log("GL_DEVICE_UUID_EXT unavailable — requesting CPU SHM fallback");
+            CPU_FALLBACK_UUID
+        };
 
         let session = session_id_from_env();
         let sock_path = canvas_socket_path(&session);
-        let client = match CanvasClient::start(sock_path.clone(), gl_uuid.unwrap_or([0u8; 16])) {
+        let client = match CanvasClient::start(sock_path.clone(), handshake_uuid) {
             Ok(c) => {
                 log(&format!("canvas IPC client started: {}", sock_path.display()));
                 Some(c)
@@ -250,19 +277,54 @@ unsafe fn ensure_render_state(
     slot.as_mut()
 }
 
-unsafe fn import_gl_canvas(
+unsafe fn drop_old_canvas(rs: &mut RenderState) {
+    if let Some(ActiveCanvas::Gpu(old)) = rs.canvas.take() {
+        (rs.gl.delete_textures)(1, &old.tex);
+        if let Some(del_mem) = rs.gl.delete_memory_objects_ext {
+            del_mem(1, &old.mem_obj);
+        }
+    }
+}
+
+unsafe fn import_canvas(
     rs: &mut RenderState,
     desc: &CanvasDescriptor,
     fd: OwnedFd,
 ) -> Result<(), String> {
+    if desc.transport == CANVAS_TRANSPORT_CPU_SHM_FD {
+        let reader = Arc::new(ShmCanvasReader::open(desc, fd)?);
+        drop_old_canvas(rs);
+
+        if let Ok(mut sz) = KNOWN_CANVAS_SIZE.lock() {
+            *sz = Some((desc.canvas_id, desc.width, desc.height));
+        }
+        if let Ok(mut cpu) = CPU_SAMPLER.lock() {
+            *cpu = Some(Arc::clone(&reader));
+        }
+        if let Ok(mut pend) = PENDING_SAMPLER.lock() {
+            *pend = None;
+        }
+
+        STAT_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        log(&format!(
+            "cpu-shm: attached canvas id=0x{:08x} {}x{} bytes={}",
+            desc.canvas_id, desc.width, desc.height, desc.alloc_size
+        ));
+        rs.canvas = Some(ActiveCanvas::Cpu(reader));
+        return Ok(());
+    }
+
+    if !rs.gl.has_memory_object_fd {
+        return Err("received GPU canvas FD but GL_EXT_memory_object_fd is unavailable".into());
+    }
+
     // Safety guard: GL_HANDLE_TYPE_OPAQUE_FD_EXT requires matching device UUIDs;
     // mismatched drivers (e.g. legacy Nouveau GLX + NVK Vulkan) can segfault inside
     // glImportMemoryFdEXT. Refuse cleanly before calling into the driver.
     if let Some(gl_uuid) = rs.gl_uuid {
         if desc.device_uuid != gl_uuid {
             return Err(format!(
-                "GPU UUID mismatch: GL={} vs Vulkan={}. \
-                 On Mesa Nouveau/NVK, try MESA_LOADER_DRIVER_OVERRIDE=zink.",
+                "GPU UUID mismatch: GL={} vs Vulkan={}",
                 format_uuid(&gl_uuid),
                 format_uuid(&desc.device_uuid)
             ));
@@ -278,20 +340,18 @@ unsafe fn import_gl_canvas(
             });
         }
     }
+    if let Ok(mut cpu) = CPU_SAMPLER.lock() {
+        *cpu = None;
+    }
 
     if let Ok(mut sz) = KNOWN_CANVAS_SIZE.lock() {
         *sz = Some((desc.canvas_id, desc.width, desc.height));
     }
 
-    let gl = &rs.gl;
-
     // Tear down any previous imported canvas before replacing it.
-    if let Some(old) = rs.canvas.take() {
-        (gl.delete_textures)(1, &old.tex);
-        if let Some(del_mem) = gl.delete_memory_objects_ext {
-            del_mem(1, &old.mem_obj);
-        }
-    }
+    drop_old_canvas(rs);
+
+    let gl = &rs.gl;
 
     // Clear any stale GL errors Unity may have left before we check ours.
     while (gl.get_error)() != GL_NO_ERROR {}
@@ -362,13 +422,13 @@ unsafe fn import_gl_canvas(
         "gl: imported canvas id=0x{:08x} {}x{} tex={} mem={} alloc={}",
         desc.canvas_id, desc.width, desc.height, tex, mem_obj, desc.alloc_size
     ));
-    rs.canvas = Some(GlCanvas {
+    rs.canvas = Some(ActiveCanvas::Gpu(GlCanvas {
         canvas_id: desc.canvas_id,
         width: desc.width,
         height: desc.height,
         mem_obj,
         tex,
-    });
+    }));
     rs.fbo_checked = false;
     Ok(())
 }
@@ -835,7 +895,7 @@ extern "C" fn on_render_event(_event_id: i32) {
         // Drain any newly arrived canvas FD from the background socket client.
         if let Some(ref client) = rs.client {
             if let Some(received) = client.take_latest() {
-                if let Err(e) = import_gl_canvas(rs, &received.desc, received.fd) {
+                if let Err(e) = import_canvas(rs, &received.desc, received.fd) {
                     ERR_IMPORT.fetch_add(1, Ordering::Relaxed);
                     STAT_ERRORS.fetch_add(1, Ordering::Relaxed);
                     set_last_error(e);
@@ -846,22 +906,20 @@ extern "C" fn on_render_event(_event_id: i32) {
                 rs.logged_uuid_mismatch = true;
                 ERR_IMPORT.fetch_add(1, Ordering::Relaxed);
                 STAT_ERRORS.fetch_add(1, Ordering::Relaxed);
-                set_last_error(
-                    "sidecar reported no Vulkan device matching Unity GL_DEVICE_UUID_EXT \
-                     (on Mesa Nouveau/NVK, try MESA_LOADER_DRIVER_OVERRIDE=zink)",
-                );
+                set_last_error("sidecar reported GPU UUID mismatch and CPU fallback unavailable");
             }
         }
 
         // Wait until we have imported the canvas matching `wanted_id` (don't
         // advance LAST_COMPLETED so the next frame retries once the FD lands).
-        let (src_tex, src_w, src_h) = match rs.canvas.as_ref() {
-            Some(c) if c.canvas_id == wanted_id => (c.tex, c.width, c.height),
-            _ => {
-                ERR_LOOKUP.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
+        let Some(ref active) = rs.canvas else {
+            ERR_LOOKUP.fetch_add(1, Ordering::Relaxed);
+            return;
         };
+        if active.canvas_id() != wanted_id {
+            ERR_LOOKUP.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
 
         let dst_w = DEST_W.load(Ordering::Acquire);
         let dst_h = DEST_H.load(Ordering::Acquire);
@@ -870,90 +928,184 @@ extern "C" fn on_render_event(_event_id: i32) {
             return;
         }
 
-        // Save previous FBO bindings so Unity's render loop is undisturbed.
-        let mut prev_read_fbo: GLint = 0;
-        let mut prev_draw_fbo: GLint = 0;
-        (rs.gl.get_integerv)(GL_READ_FRAMEBUFFER_BINDING, &mut prev_read_fbo);
-        (rs.gl.get_integerv)(GL_DRAW_FRAMEBUFFER_BINDING, &mut prev_draw_fbo);
+        match active {
+            ActiveCanvas::Cpu(reader) => {
+                let reader = Arc::clone(reader);
+                let src_w = reader.width();
+                let src_h = reader.height();
+                let rgba = reader.active_rgba_slice();
 
-        (rs.gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, rs.src_fbo);
-        (rs.gl.framebuffer_texture_2d)(
-            GL_READ_FRAMEBUFFER,
-            GL_COLOR_ATTACHMENT0,
-            GL_TEXTURE_2D,
-            src_tex,
-            0,
-        );
+                // Upload straight-alpha RGBA8 directly into Unity's destination Texture2D.
+                let mut prev_tex_2d: GLint = 0;
+                let mut prev_unpack_pbo: GLint = 0;
+                let mut prev_unpack_align: GLint = 4;
+                let mut prev_unpack_row: GLint = 0;
+                (rs.gl.get_integerv)(GL_TEXTURE_BINDING_2D, &mut prev_tex_2d);
+                (rs.gl.get_integerv)(GL_PIXEL_UNPACK_BUFFER_BINDING, &mut prev_unpack_pbo);
+                (rs.gl.get_integerv)(GL_UNPACK_ALIGNMENT, &mut prev_unpack_align);
+                (rs.gl.get_integerv)(GL_UNPACK_ROW_LENGTH, &mut prev_unpack_row);
 
-        (rs.gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, rs.dst_fbo);
-        if rs.last_dst_tex != dest_tex {
-            (rs.gl.framebuffer_texture_2d)(
-                GL_DRAW_FRAMEBUFFER,
-                GL_COLOR_ATTACHMENT0,
-                GL_TEXTURE_2D,
-                dest_tex,
-                0,
-            );
-            rs.last_dst_tex = dest_tex;
-            rs.fbo_checked = false;
-        }
+                if prev_unpack_pbo != 0 {
+                    (rs.gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, 0);
+                }
+                (rs.gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
+                (rs.gl.pixel_storei)(
+                    GL_UNPACK_ROW_LENGTH,
+                    if src_w == dst_w { 0 } else { src_w as GLint },
+                );
 
-        if !rs.fbo_checked {
-            let r_status = (rs.gl.check_framebuffer_status)(GL_READ_FRAMEBUFFER);
-            let d_status = (rs.gl.check_framebuffer_status)(GL_DRAW_FRAMEBUFFER);
-            if r_status != GL_FRAMEBUFFER_COMPLETE || d_status != GL_FRAMEBUFFER_COMPLETE {
-                log(&format!(
-                    "gl: FBO incomplete read=0x{r_status:x} draw=0x{d_status:x}"
-                ));
-                ERR_FBO.fetch_add(1, Ordering::Relaxed);
-                STAT_ERRORS.fetch_add(1, Ordering::Relaxed);
+                let upload_w = src_w.min(dst_w);
+                let upload_h = src_h.min(dst_h);
+                (rs.gl.bind_texture)(GL_TEXTURE_2D, dest_tex);
+                (rs.gl.tex_sub_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    upload_w as GLsizei,
+                    upload_h as GLsizei,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    rgba.as_ptr() as *const c_void,
+                );
+                (rs.gl.bind_texture)(GL_TEXTURE_2D, prev_tex_2d as GLuint);
+                (rs.gl.pixel_storei)(GL_UNPACK_ALIGNMENT, prev_unpack_align);
+                (rs.gl.pixel_storei)(GL_UNPACK_ROW_LENGTH, prev_unpack_row);
+                if prev_unpack_pbo != 0 {
+                    (rs.gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, prev_unpack_pbo as GLuint);
+                }
+
+                // Decode row-0 punch-through rects directly from the mmap (no glReadPixels!).
+                let mut rects = [StreamRectSlot::default(); STREAM_RECT_CAPACITY];
+                let rect_count = if (src_w as usize) >= ENCODING_ROW_PIXELS {
+                    if !rs.logged_first_decode {
+                        log(&format!(
+                            "decode probe (cpu-shm): header pixel RGBA = {:02x} {:02x} {:02x} {:02x} (expect R=0x{:02x} for magic)",
+                            rgba[0], rgba[1], rgba[2], rgba[3], ENCODING_MAGIC
+                        ));
+                        rs.logged_first_decode = true;
+                    }
+                    let count = decode_row0_bytes(rgba, &mut rects);
+                    if rgba[0] == ENCODING_MAGIC && rs.logged_rect_count != count as i32 {
+                        log(&format!("decode (cpu-shm): header magic OK, {count} rect(s) declared"));
+                        rs.logged_rect_count = count as i32;
+                    }
+                    count
+                } else {
+                    0
+                };
+
+                if rect_count > 0 {
+                    // Ensure Unity's dest texture is attached to dst_fbo for stream compositing.
+                    if rs.last_dst_tex != dest_tex {
+                        let mut prev_draw_fbo: GLint = 0;
+                        (rs.gl.get_integerv)(GL_DRAW_FRAMEBUFFER_BINDING, &mut prev_draw_fbo);
+                        (rs.gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, rs.dst_fbo);
+                        (rs.gl.framebuffer_texture_2d)(
+                            GL_DRAW_FRAMEBUFFER,
+                            GL_COLOR_ATTACHMENT0,
+                            GL_TEXTURE_2D,
+                            dest_tex,
+                            0,
+                        );
+                        (rs.gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, prev_draw_fbo as GLuint);
+                        rs.last_dst_tex = dest_tex;
+                    }
+                    gl_composite_streams(rs, &rects[..rect_count]);
+                }
+
+                STAT_BLITS.fetch_add(1, Ordering::Relaxed);
+                LAST_COMPLETED.store(packed, Ordering::Release);
+            }
+            ActiveCanvas::Gpu(c) => {
+                let (src_tex, src_w, src_h) = (c.tex, c.width, c.height);
+
+                // Save previous FBO bindings so Unity's render loop is undisturbed.
+                let mut prev_read_fbo: GLint = 0;
+                let mut prev_draw_fbo: GLint = 0;
+                (rs.gl.get_integerv)(GL_READ_FRAMEBUFFER_BINDING, &mut prev_read_fbo);
+                (rs.gl.get_integerv)(GL_DRAW_FRAMEBUFFER_BINDING, &mut prev_draw_fbo);
+
+                (rs.gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, rs.src_fbo);
+                (rs.gl.framebuffer_texture_2d)(
+                    GL_READ_FRAMEBUFFER,
+                    GL_COLOR_ATTACHMENT0,
+                    GL_TEXTURE_2D,
+                    src_tex,
+                    0,
+                );
+
+                (rs.gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, rs.dst_fbo);
+                if rs.last_dst_tex != dest_tex {
+                    (rs.gl.framebuffer_texture_2d)(
+                        GL_DRAW_FRAMEBUFFER,
+                        GL_COLOR_ATTACHMENT0,
+                        GL_TEXTURE_2D,
+                        dest_tex,
+                        0,
+                    );
+                    rs.last_dst_tex = dest_tex;
+                    rs.fbo_checked = false;
+                }
+
+                if !rs.fbo_checked {
+                    let r_status = (rs.gl.check_framebuffer_status)(GL_READ_FRAMEBUFFER);
+                    let d_status = (rs.gl.check_framebuffer_status)(GL_DRAW_FRAMEBUFFER);
+                    if r_status != GL_FRAMEBUFFER_COMPLETE || d_status != GL_FRAMEBUFFER_COMPLETE {
+                        log(&format!(
+                            "gl: FBO incomplete read=0x{r_status:x} draw=0x{d_status:x}"
+                        ));
+                        ERR_FBO.fetch_add(1, Ordering::Relaxed);
+                        STAT_ERRORS.fetch_add(1, Ordering::Relaxed);
+                        (rs.gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, prev_read_fbo as GLuint);
+                        (rs.gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, prev_draw_fbo as GLuint);
+                        return;
+                    }
+                    rs.fbo_checked = true;
+                    log(&format!(
+                        "gl: FBOs complete — blit ready (src={src_w}x{src_h} dst={dst_w}x{dst_h})"
+                    ));
+                }
+
+                // Disable scissor during blit in case Unity left a scissor rect active.
+                let prev_scissor = (rs.gl.is_enabled)(GL_SCISSOR_TEST);
+                if prev_scissor != GL_FALSE {
+                    (rs.gl.disable)(GL_SCISSOR_TEST);
+                }
+
+                (rs.gl.blit_framebuffer)(
+                    0,
+                    0,
+                    src_w as GLint,
+                    src_h as GLint,
+                    0,
+                    0,
+                    dst_w as GLint,
+                    dst_h as GLint,
+                    GL_COLOR_BUFFER_BIT,
+                    GL_NEAREST as GLenum,
+                );
+
+                if prev_scissor != GL_FALSE {
+                    (rs.gl.enable)(GL_SCISSOR_TEST);
+                }
+
+                // Decode row-0 punch-through rects while src_fbo is still bound for read.
+                let mut rects = [StreamRectSlot::default(); STREAM_RECT_CAPACITY];
+                let rect_count = decode_stream_rects_from_read_fbo(rs, src_w, &mut rects);
+
                 (rs.gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, prev_read_fbo as GLuint);
                 (rs.gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, prev_draw_fbo as GLuint);
-                return;
+
+                // Composite any active punch-through stream portraits over the dest texture.
+                if rect_count > 0 {
+                    gl_composite_streams(rs, &rects[..rect_count]);
+                }
+
+                STAT_BLITS.fetch_add(1, Ordering::Relaxed);
+                LAST_COMPLETED.store(packed, Ordering::Release);
             }
-            rs.fbo_checked = true;
-            log(&format!(
-                "gl: FBOs complete — blit ready (src={src_w}x{src_h} dst={dst_w}x{dst_h})"
-            ));
         }
-
-        // Disable scissor during blit in case Unity left a scissor rect active.
-        let prev_scissor = (rs.gl.is_enabled)(GL_SCISSOR_TEST);
-        if prev_scissor != GL_FALSE {
-            (rs.gl.disable)(GL_SCISSOR_TEST);
-        }
-
-        (rs.gl.blit_framebuffer)(
-            0,
-            0,
-            src_w as GLint,
-            src_h as GLint,
-            0,
-            0,
-            dst_w as GLint,
-            dst_h as GLint,
-            GL_COLOR_BUFFER_BIT,
-            GL_NEAREST as GLenum,
-        );
-
-        if prev_scissor != GL_FALSE {
-            (rs.gl.enable)(GL_SCISSOR_TEST);
-        }
-
-        // Decode row-0 punch-through rects while src_fbo is still bound for read.
-        let mut rects = [StreamRectSlot::default(); STREAM_RECT_CAPACITY];
-        let rect_count = decode_stream_rects_from_read_fbo(rs, src_w, &mut rects);
-
-        (rs.gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, prev_read_fbo as GLuint);
-        (rs.gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, prev_draw_fbo as GLuint);
-
-        // Composite any active punch-through stream portraits over the dest texture.
-        if rect_count > 0 {
-            gl_composite_streams(rs, &rects[..rect_count]);
-        }
-
-        STAT_BLITS.fetch_add(1, Ordering::Relaxed);
-        LAST_COMPLETED.store(packed, Ordering::Release);
     }
 }
 
@@ -983,6 +1135,9 @@ pub unsafe extern "C" fn UnityPluginUnload() {
         *guard = None;
     }
     if let Ok(mut guard) = PENDING_SAMPLER.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = CPU_SAMPLER.lock() {
         *guard = None;
     }
     if let Ok(mut guard) = STREAM_TEX.lock() {
@@ -1086,6 +1241,21 @@ pub unsafe extern "C" fn DgHudNative_SamplePixel(
         return 0;
     }
     *out_bgra = 0;
+
+    // Fast path: CPU SHM fallback shares the double-buffered memfd directly.
+    if let Ok(guard) = CPU_SAMPLER.lock() {
+        if let Some(ref reader) = *guard {
+            if reader.canvas_id() == io_surface_id {
+                return match reader.sample_bgra(x, y) {
+                    Some(bgra) => {
+                        *out_bgra = bgra;
+                        1
+                    }
+                    None => 0,
+                };
+            }
+        }
+    }
 
     // Drain any new canvas FD handed off by the render thread.
     let pending = PENDING_SAMPLER.lock().ok().and_then(|mut g| g.take());
